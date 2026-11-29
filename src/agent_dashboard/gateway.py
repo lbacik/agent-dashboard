@@ -1,20 +1,13 @@
 """Docker gateway: the only module that builds Docker argv.
 
 All Docker access uses argv lists (no shell). The gateway exposes discovery
-(``list_instances``), one telemetry exec per running container
-(``telemetry``), one Attempt log history exec per running container
-(``attempt_history``), the per-attempt event stream reads, and one Evidence
-file read per file (``read_file``), and one Control action or command-status
-exec per live instance (``control`` / ``command_status``, at most one in
-flight per container). Stopped containers cannot run ``docker
-exec``, so their Attempt logs arrive through ``docker cp`` tree copies
-(``copy_logs`` for the whole list, ``copy_run`` for one attempt), parsed on
-the dashboard side with the same validation and caps. Exit codes are never
-raised as errors here, except a missing Evidence file (``docker cp`` exit 1
-with ``Could not find the file`` on stderr) or a missing copied tree (``no
-such`` path on stderr), which map to ``FileNotFoundError``: the collector
-classifies each telemetry exec into a poll outcome, and the history reader
-maps its exec output into attempt summaries.
+(``list_instances``), one contract ``status`` exec per running container,
+the contract ``attempts`` / ``export`` reads (live and via the Offline Read
+helper for stopped containers), and one contract Control mutation or command
+exec per live instance (at most one in flight per container). Exit codes are
+never raised as errors here: the collector classifies each exec into a poll
+outcome. Containers carrying only the legacy role label are discovered but
+never polled, exec'd, copied or controlled (ADR 0018).
 """
 
 from __future__ import annotations
@@ -50,15 +43,23 @@ BACKEND_LABEL = "io.github.lbacik.agent-operator.backend"
 #: carrying this label.
 OFFLINE_READ_MARKER_LABEL = "io.github.lbacik.agent-dashboard.offline-read"
 
-#: Container paths through discovery: the legacy telemetry path or the
-#: contract ``agentctl --contract 1 status`` path (ADR 0014).
-LEGACY_PATH = "legacy"
+#: Container paths through discovery (ADR 0014, ADR 0018): the contract
+#: ``agentctl --contract 1 status`` path is the only way in. A container
+#: carrying only the legacy role label keeps this path value but carries an
+#: unsupported note and is never polled.
 CONTRACT_PATH = "contract"
+
+#: Note for a container carrying only the legacy role label: it renders as
+#: one unsupported Fleet row with no polling and no Control (ADR 0018).
+UNSUPPORTED_NO_CONTRACT_LABEL = (
+    "no contract label: add the agent-operator discovery labels "
+    "(contract, instance, exec-user, backend)"
+)
 
 # Tab-separated columns: id, name, state, oneoff label value, then the
 # contract discovery labels (contract presence, instance, exec user,
 # backend) plus the Offline Read marker. A row whose contract column is
-# non-empty takes the contract path; otherwise it is a legacy instance.
+# non-empty takes the contract path; otherwise it is an unsupported row.
 PS_FORMAT = (
     '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Label "com.docker.compose.oneoff"}}'
     f'\t{{{{.Label "{CONTRACT_LABEL}"}}}}'
@@ -76,107 +77,10 @@ AGENTCTL_PATH = "/usr/local/bin/agentctl"
 #: an argv is built.
 CONTAINER_ID_RE = re.compile(r"[0-9a-fA-F]{1,64}\Z")
 
-#: Collector run inside the managed instance by ``argv_attempt_history``.
-#: A fixed script (never interpolated with operator input): it walks
-#: ``/data/logs/<issue>/<started_at>/`` with the verified name shapes, keeps
-#: one record per run directory (even when ``attempt.json`` is missing or
-#: unparsable, so the Attempt log stays reachable), flags whether
-#: ``agent_output.json`` exists, reads the active checkpoint for the
-#: in-progress attempt, and prints one JSON document. ``/data/logs`` itself
-#: holds the paths, so no raw path ever appears in the argv.
-HISTORY_SCRIPT = """\
-import json
-import os
-import re
 
-BASE = "/data/logs"
-STATE = "/data/state/attempt.json"
-ISSUE_RE = re.compile(r"[0-9]+\\Z")
-STARTED_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}\\.[0-9]+Z\\Z")
-MAX_ATTEMPT_BYTES = 1000000
-MAX_STATE_BYTES = 65536
-
-
-def read_capped(path, limit):
-    with open(path, "rb") as handle:
-        data = handle.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("file too large")
-    return data
-
-
-out = {"layout": "attempt-logs/v1", "attempts": [], "active_started_at": None, "unreadable": 0}
-try:
-    issues = sorted(os.listdir(BASE))
-except OSError:
-    print(json.dumps({"layout": "unknown", "reason": "missing /data/logs", "attempts": []}))
-    raise SystemExit(0)
-for issue in issues:
-    if not ISSUE_RE.match(issue):
-        continue
-    issue_dir = os.path.join(BASE, issue)
-    if not os.path.isdir(issue_dir):
-        continue
-    try:
-        started_names = sorted(os.listdir(issue_dir))
-    except OSError:
-        out["unreadable"] += 1
-        continue
-    for started in started_names:
-        if not STARTED_RE.match(started):
-            continue
-        run_dir = os.path.join(issue_dir, started)
-        path = os.path.join(run_dir, "attempt.json")
-        try:
-            record = json.loads(read_capped(path, MAX_ATTEMPT_BYTES).decode("utf-8"))
-        except (OSError, ValueError):
-            out["unreadable"] += 1
-            record = None
-        if record is not None and not isinstance(record, dict):
-            out["unreadable"] += 1
-            record = None
-        has_events = os.path.isfile(os.path.join(run_dir, "agent_output.json"))
-        out["attempts"].append(
-            {
-                "issue": int(issue),
-                "started": started,
-                "attempt": record,
-                "has_events": has_events,
-            }
-        )
-try:
-    state = json.loads(read_capped(STATE, MAX_STATE_BYTES).decode("utf-8"))
-    if isinstance(state, dict) and isinstance(state.get("started_at"), str):
-        out["active_started_at"] = state["started_at"]
-except (OSError, ValueError):
-    pass
-print(json.dumps(out))
-"""
-
-#: Layout marker the per-attempt events collector stamps on its output.
-ATTEMPT_EVENTS_LAYOUT = "attempt-events/v1"
-
-#: Layout marker the per-attempt full-log collector stamps on its output.
-ATTEMPT_LOG_LAYOUT = "attempt-log/v1"
-
-#: Layout marker the per-attempt tail collector stamps on its output: the
-#: newest events of the same stream with the full count, so ``seq`` stays
-#: correct past the head cap.
-ATTEMPT_LOG_TAIL_LAYOUT = "attempt-log-tail/v1"
-
-#: Cap on the ``agent_output.json`` bytes the full-log collector reads: the
-#: page shows the first events with a truncation notice past this size.
-LOG_STREAM_CAP = 4 * 1024 * 1024
-
-#: Cap on the ``agent_output.json`` tail bytes the tail collector reads: the
-#: last bytes aligned to whole lines, so the Activity widget sees the newest
-#: events even past the head cap. Counting the full stream's non-blank lines
-#: is a chunked binary scan (no extra memory); the parsed tail stays bounded
-#: by this cap and the read by ``log_timeout`` like the other collectors.
-LOG_TAIL_CAP = 512 * 1024
-
-#: Default bound for one Attempt log read (bigger payloads than telemetry).
-LOG_EXEC_TIMEOUT = 15.0
+#: Legacy in-container collectors removed (ADR 0018): contract instances
+#: are read with ``agentctl --contract 1`` and the ``/data/logs`` scripts,
+#: layout markers, caps and attempt-reference shapes below are gone.
 
 #: Default bound for one Control exec. Control execs wait on the agent's own
 #: socket (up to 10 s), so the dashboard-side bound must stay above it;
@@ -185,440 +89,6 @@ DEFAULT_CONTROL_EXEC_TIMEOUT = 15.0
 
 #: A control exec timeout at or below this is a startup error.
 MIN_CONTROL_EXEC_TIMEOUT = 10.0
-
-#: At most this many Attempt log operations run at once; the semaphore lives
-#: on the gateway, separate from the poll cycle's ``max_concurrent_execs``.
-LOG_MAX_CONCURRENT = 4
-
-#: Collector run inside the managed instance by ``argv_attempt_log``.
-#: A fixed script (never interpolated with operator input): the attempt
-#: reference travels as two argv arguments that the script re-validates
-#: with the verified name shapes before joining any path, so the daemon's
-#: ``..`` resolution cannot escape ``/data/logs``. It reads the attempt's
-#: ``attempt.json`` summary (``None`` when missing: in progress or crashed)
-#: and the full ordered ``agent_output.json`` event stream up to
-#: :data:`LOG_STREAM_CAP` bytes. Lines that do not parse become synthetic
-#: ``unparsable_line`` WARNING rows inline, so row numbers keep matching the
-#: file; past the cap the head is kept with ``truncated`` set and the true
-#: ``file_size`` reported for the notice.
-ATTEMPT_LOG_SCRIPT = """\
-import json
-import os
-import re
-import sys
-
-BASE = "/data/logs"
-ISSUE_RE = re.compile(r"[0-9]+\\Z")
-STARTED_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}\\.[0-9]+Z\\Z")
-MAX_ATTEMPT_BYTES = 1000000
-MAX_EVENTS_BYTES = 4194304
-
-
-def read_capped(path, limit):
-    with open(path, "rb") as handle:
-        data = handle.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("file too large")
-    return data
-
-
-def unknown(reason):
-    print(json.dumps({"layout": "unknown", "reason": reason}))
-    raise SystemExit(0)
-
-
-args = sys.argv[1:]
-if len(args) != 2:
-    unknown("expected issue and started arguments")
-issue, started = args
-if not ISSUE_RE.match(issue) or not STARTED_RE.match(started):
-    unknown("invalid attempt reference")
-if not os.path.isdir(BASE):
-    unknown("missing /data/logs")
-attempt_dir = os.path.join(BASE, issue, started)
-attempt = None
-unreadable = 0
-try:
-    record = json.loads(
-        read_capped(os.path.join(attempt_dir, "attempt.json"), MAX_ATTEMPT_BYTES).decode(
-            "utf-8"
-        )
-    )
-except OSError:
-    pass
-except ValueError:
-    unreadable += 1
-else:
-    if isinstance(record, dict):
-        attempt = record
-    else:
-        unreadable += 1
-events = []
-total_events = 0
-truncated = False
-file_size = 0
-events_path = os.path.join(attempt_dir, "agent_output.json")
-try:
-    file_size = os.path.getsize(events_path)
-except OSError:
-    pass
-else:
-    try:
-        raw = read_capped(events_path, MAX_EVENTS_BYTES).decode("utf-8")
-    except ValueError:
-        truncated = True
-        with open(events_path, "rb") as handle:
-            raw = handle.read(MAX_EVENTS_BYTES).decode("utf-8", errors="replace")
-    except OSError:
-        unreadable += 1
-        raw = None
-    if raw is not None:
-        for line in raw.splitlines():
-            if not line.strip():
-                continue
-            total_events += 1
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                events.append(
-                    {
-                        "timestamp": None,
-                        "level": "WARNING",
-                        "event": "unparsable_line",
-                        "detail": line[:200],
-                    }
-                )
-                continue
-            if not isinstance(entry, dict):
-                events.append(
-                    {
-                        "timestamp": None,
-                        "level": "WARNING",
-                        "event": "unparsable_line",
-                        "detail": line[:200],
-                    }
-                )
-                continue
-            events.append(
-                {
-                    "timestamp": entry.get("timestamp"),
-                    "level": entry.get("level"),
-                    "event": entry.get("event"),
-                    "detail": entry.get("detail"),
-                }
-            )
-print(
-    json.dumps(
-        {
-            "layout": "attempt-log/v1",
-            "issue": int(issue),
-            "started": started,
-            "attempt": attempt,
-            "events": events,
-            "total_events": total_events,
-            "unreadable": unreadable,
-            "truncated": truncated,
-            "file_size": file_size,
-        }
-    )
-)
-"""
-
-
-#: Collector run inside the managed instance by ``argv_attempt_tail_log``.
-#: A fixed script (never interpolated with operator input): the attempt
-#: reference travels as two argv arguments that the script re-validates
-#: with the verified name shapes before joining any path, so the daemon's
-#: ``..`` resolution cannot escape ``/data/logs``. It reads the attempt's
-#: ``attempt.json`` summary (``None`` when missing: in progress or crashed)
-#: and the last :data:`LOG_TAIL_CAP` bytes of the ``agent_output.json``
-#: event stream, aligned to whole lines. The full stream's non-blank line
-#: count is scanned in binary chunks (bounded memory) so the returned rows
-#: carry the file's line numbers in ``total_events``; lines that do not
-#: parse become synthetic ``unparsable_line`` WARNING rows inline. Past the
-#: cap the tail is kept with ``truncated`` set and the true ``file_size``
-#: reported; a small stream returns the whole file untruncated.
-ATTEMPT_LOG_TAIL_SCRIPT = """\
-import json
-import os
-import re
-import sys
-
-BASE = "/data/logs"
-ISSUE_RE = re.compile(r"[0-9]+\\Z")
-STARTED_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}\\.[0-9]+Z\\Z")
-MAX_ATTEMPT_BYTES = 1000000
-MAX_TAIL_BYTES = 524288
-
-
-def read_capped(path, limit):
-    with open(path, "rb") as handle:
-        data = handle.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("file too large")
-    return data
-
-
-def unknown(reason):
-    print(json.dumps({"layout": "unknown", "reason": reason}))
-    raise SystemExit(0)
-
-
-def parse_line(line):
-    if not line.strip():
-        return None
-    try:
-        entry = json.loads(line)
-    except ValueError:
-        return {
-            "timestamp": None,
-            "level": "WARNING",
-            "event": "unparsable_line",
-            "detail": line[:200],
-        }
-    if not isinstance(entry, dict):
-        return {
-            "timestamp": None,
-            "level": "WARNING",
-            "event": "unparsable_line",
-            "detail": line[:200],
-        }
-    return {
-        "timestamp": entry.get("timestamp"),
-        "level": entry.get("level"),
-        "event": entry.get("event"),
-        "detail": entry.get("detail"),
-    }
-
-
-args = sys.argv[1:]
-if len(args) != 2:
-    unknown("expected issue and started arguments")
-issue, started = args
-if not ISSUE_RE.match(issue) or not STARTED_RE.match(started):
-    unknown("invalid attempt reference")
-if not os.path.isdir(BASE):
-    unknown("missing /data/logs")
-attempt_dir = os.path.join(BASE, issue, started)
-attempt = None
-unreadable = 0
-try:
-    record = json.loads(
-        read_capped(os.path.join(attempt_dir, "attempt.json"), MAX_ATTEMPT_BYTES).decode(
-            "utf-8"
-        )
-    )
-except OSError:
-    pass
-except ValueError:
-    unreadable += 1
-else:
-    if isinstance(record, dict):
-        attempt = record
-    else:
-        unreadable += 1
-events = []
-total_events = 0
-truncated = False
-file_size = 0
-events_path = os.path.join(attempt_dir, "agent_output.json")
-try:
-    file_size = os.path.getsize(events_path)
-except OSError:
-    pass
-else:
-    try:
-        with open(events_path, "rb") as handle:
-            count = 0
-            for raw_line in handle:
-                if raw_line.strip():
-                    count += 1
-        total_events = count
-    except OSError:
-        unreadable += 1
-        total_events = 0
-    else:
-        if total_events == 0:
-            truncated = False
-        elif file_size <= MAX_TAIL_BYTES:
-            try:
-                with open(events_path, "rb") as handle:
-                    raw = handle.read().decode("utf-8", errors="replace")
-            except OSError:
-                unreadable += 1
-                raw = None
-            if raw is not None:
-                for line in raw.splitlines():
-                    parsed = parse_line(line)
-                    if parsed is not None:
-                        events.append(parsed)
-            truncated = False
-        else:
-            truncated = True
-            try:
-                with open(events_path, "rb") as handle:
-                    handle.seek(file_size - MAX_TAIL_BYTES)
-                    tail = handle.read()
-                with open(events_path, "rb") as handle:
-                    handle.seek(file_size - MAX_TAIL_BYTES - 1)
-                    prev = handle.read(1)
-            except OSError:
-                unreadable += 1
-                tail = None
-                prev = b"\\n"
-            if tail is not None:
-                lines = tail.decode("utf-8", errors="replace").splitlines()
-                if prev != b"\\n" and lines:
-                    lines = lines[1:]
-                for line in lines:
-                    parsed = parse_line(line)
-                    if parsed is not None:
-                        events.append(parsed)
-print(
-    json.dumps(
-        {
-            "layout": "attempt-log-tail/v1",
-            "issue": int(issue),
-            "started": started,
-            "attempt": attempt,
-            "events": events,
-            "total_events": total_events,
-            "unreadable": unreadable,
-            "truncated": truncated,
-            "file_size": file_size,
-        }
-    )
-)
-"""
-
-
-#: Collector run inside the managed instance by ``argv_attempt_events``.
-#: A fixed script (never interpolated with operator input): the attempt
-#: reference travels as two argv arguments that the script re-validates
-#: with the verified name shapes before joining any path, so the daemon's
-#: ``..`` resolution cannot escape ``/data/logs``. It reads the attempt's
-#: ``attempt.json`` summary and keeps only the ``agent_output.json`` events
-#: the progress chart needs (periodic limit readings plus threshold and
-#: handoff events); the full stream never crosses the exec boundary.
-ATTEMPT_EVENTS_SCRIPT = """\
-import json
-import os
-import re
-import sys
-
-BASE = "/data/logs"
-ISSUE_RE = re.compile(r"[0-9]+\\Z")
-STARTED_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}\\.[0-9]+Z\\Z")
-MAX_ATTEMPT_BYTES = 1000000
-MAX_EVENTS_BYTES = 2000000
-KEEP_EVENTS = frozenset([
-    "limits_checked",
-    "token_soft_threshold_crossed",
-    "token_soft_threshold_subagents_stopped",
-    "token_soft_threshold_handoff_note_committed",
-])
-
-
-def read_capped(path, limit):
-    with open(path, "rb") as handle:
-        data = handle.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("file too large")
-    return data
-
-
-def unknown(reason):
-    print(json.dumps({"layout": "unknown", "reason": reason}))
-    raise SystemExit(0)
-
-
-args = sys.argv[1:]
-if len(args) != 2:
-    unknown("expected issue and started arguments")
-issue, started = args
-if not ISSUE_RE.match(issue) or not STARTED_RE.match(started):
-    unknown("invalid attempt reference")
-if not os.path.isdir(BASE):
-    unknown("missing /data/logs")
-attempt_dir = os.path.join(BASE, issue, started)
-attempt = None
-unreadable = 0
-try:
-    record = json.loads(
-        read_capped(os.path.join(attempt_dir, "attempt.json"), MAX_ATTEMPT_BYTES).decode(
-            "utf-8"
-        )
-    )
-except (OSError, ValueError):
-    unreadable += 1
-else:
-    if isinstance(record, dict):
-        attempt = record
-    else:
-        unreadable += 1
-events = []
-total_events = 0
-truncated = False
-try:
-    raw = read_capped(
-        os.path.join(attempt_dir, "agent_output.json"), MAX_EVENTS_BYTES
-    ).decode("utf-8")
-except ValueError:
-    truncated = True
-except OSError:
-    unreadable += 1
-else:
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        total_events += 1
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            unreadable += 1
-            continue
-        if not isinstance(entry, dict):
-            unreadable += 1
-            continue
-        name = entry.get("event")
-        if not isinstance(name, str):
-            continue
-        if name not in KEEP_EVENTS and "handoff" not in name.lower():
-            continue
-        events.append(
-            {
-                "timestamp": entry.get("timestamp"),
-                "level": entry.get("level"),
-                "event": name,
-                "detail": entry.get("detail"),
-            }
-        )
-print(
-    json.dumps(
-        {
-            "layout": "attempt-events/v1",
-            "issue": int(issue),
-            "started": started,
-            "attempt": attempt,
-            "events": events,
-            "total_events": total_events,
-            "unreadable": unreadable,
-            "truncated": truncated,
-        }
-    )
-)
-"""
-
-#: One attempt reference: digits-only issue plus the UTC start with ``:``
-#: (as in ``attempt.json``) or ``-`` (as in the log directory name) and
-#: mandatory fractional seconds.
-ATTEMPT_ISSUE_RE = re.compile(r"[0-9]+\Z")
-ATTEMPT_STARTED_DASH_RE = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}\.[0-9]+Z\Z"
-)
-ATTEMPT_STARTED_COLON_RE = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+Z\Z"
-)
 
 
 class GatewayError(Exception):
@@ -630,14 +100,6 @@ class DockerNotAvailableError(GatewayError):
 
 
 class DiscoveryTimeoutError(GatewayError):
-    pass
-
-
-class TelemetryTimeoutError(GatewayError):
-    pass
-
-
-class AttemptLogTimeoutError(GatewayError):
     pass
 
 
@@ -659,14 +121,6 @@ class ControlBusyError(GatewayError):
 
 
 @dataclass(frozen=True)
-class TelemetryExec:
-    """One finished ``docker exec``: raw stdout plus the exit code."""
-
-    stdout: bytes
-    returncode: int
-
-
-@dataclass(frozen=True)
 class ControlExec:
     """One finished control exec: raw stdout, raw stderr, plus the exit code.
 
@@ -683,18 +137,19 @@ class ManagedInstance:
     """One managed instance (agent container) seen by discovery.
 
     ``name`` is the dashboard address: the ``instance`` label for a valid
-    contract instance, else the container name. ``path`` is ``legacy`` or
-    ``contract`` (ADR 0014); the contract label wins when a container
-    carries both. ``note`` explains why a row is never polled: a
-    misconfigured contract container (bad instance name, missing or
-    privileged exec user) or a duplicated address. ``duplicate`` is true
-    when another container shares the address.
+    contract instance, else the container name. Every instance takes the
+    contract path (ADR 0014, ADR 0018); the contract label wins when a
+    container carries both. ``note`` explains why a row is never polled: a
+    container without the contract label, a misconfigured contract
+    container (bad instance name, missing or privileged exec user) or a
+    duplicated address. ``duplicate`` is true when another container shares
+    the address.
     """
 
     name: str
     container_id: str
     raw_state: str
-    path: str = LEGACY_PATH
+    path: str = CONTRACT_PATH
     instance: str | None = None
     exec_user: str | None = None
     backend: str | None = None
@@ -754,20 +209,6 @@ def argv_list_instances() -> list[list[str]]:
     ]
 
 
-def argv_telemetry(container_id: str) -> list[str]:
-    """Argv for one telemetry exec, addressed by container ID, never by name."""
-    return [
-        "docker",
-        "exec",
-        "--user",
-        AGENT_USER,
-        container_id,
-        AGENTCTL_PATH,
-        "telemetry",
-        "--json",
-    ]
-
-
 def validate_container_id(container_id: str) -> str:
     """Return the container ID when it is a hex Docker ID, else raise.
 
@@ -779,11 +220,6 @@ def validate_container_id(container_id: str) -> str:
     return container_id
 
 
-#: Control actions the dashboard can send to a live managed instance: the
-#: agent's command kinds, so the same key names a Control action, a
-#: ``control.commands`` record and a Control audit entry.
-CONTROL_ACTIONS = frozenset({"stop", "stop_after", "resume", "handoff", "next_issue"})
-
 #: Contract-path Control actions the dashboard offers on live contract
 #: instances: the two core mutations plus the capability-gated ones (spec
 #: "Control actions (contract path)"). ``stop_after`` needs the
@@ -794,11 +230,7 @@ CONTRACT_CONTROL_ACTIONS = frozenset(
     {"stop", "stop_after", "resume", "handoff", "next_issue"}
 )
 
-#: ``stop --after`` takes 1-99 attempts, no leading zeros.
-CONTROL_N_RE = re.compile(r"[1-9][0-9]?\Z")
-
-#: ``stop --after`` on the contract path takes 1-999 attempts, no leading
-#: zeros (the contract range; the legacy path keeps 1-99).
+#: ``stop --after`` takes 1-999 attempts, no leading zeros.
 CONTRACT_N_RE = re.compile(r"[1-9][0-9]{0,2}\Z")
 MAX_CONTRACT_N = 999
 
@@ -806,24 +238,9 @@ MAX_CONTRACT_N = 999
 CONTROL_ISSUE_RE = re.compile(r"[1-9][0-9]{0,9}\Z")
 MAX_CONTROL_ISSUE = 2147483647
 
-#: The only request IDs the dashboard sends: ``dash-`` plus 16 lowercase hex.
-REQUEST_ID_RE = re.compile(r"dash-[0-9a-f]{16}\Z")
-
 #: ``owner/name`` the confirmation form carried, passed to ``agentctl`` as
 #: ``--expect-repo`` when the agent supports the guard.
 EXPECT_REPO_RE = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}\Z")
-
-
-def validate_control_action(action: str) -> str:
-    """Return the action key when it names a Control action, else raise.
-
-    The check runs in the route layer first and again inside the ``argv_*``
-    functions (the gateway does not trust its caller). Uses only full
-    matches; a failure raises :class:`ValueError` before any argv exists.
-    """
-    if not isinstance(action, str) or action not in CONTROL_ACTIONS:
-        raise ValueError(f"invalid control action: {action!r}")
-    return action
 
 
 def _validate_control_int(
@@ -848,16 +265,8 @@ def _validate_control_int(
     raise ValueError(f"invalid {name}: {value!r}")
 
 
-def validate_control_n(n: int | str) -> int:
-    """Return the ``stop --after`` attempt count (1-99), else raise."""
-    return _validate_control_int(n, CONTROL_N_RE, 99, "attempts before stopping")
-
-
 def validate_contract_n(n: int | str) -> int:
-    """Return the contract ``stop --after`` attempt count (1-999), else raise.
-
-    The legacy path keeps 1-99; only the contract path accepts up to 999.
-    """
+    """Return the ``stop --after`` attempt count (1-999), else raise."""
     return _validate_control_int(
         n, CONTRACT_N_RE, MAX_CONTRACT_N, "attempts before stopping"
     )
@@ -870,18 +279,6 @@ def validate_control_issue(issue: int | str) -> int:
     )
 
 
-def validate_request_id(request_id: str) -> str:
-    """Return the request ID when it is a ``dash-`` ID the dashboard sent.
-
-    Anything else (empty, wrong prefix, wrong length or alphabet, sign,
-    whitespace, an extra ``=``/``--``) raises :class:`ValueError` before
-    any argv exists.
-    """
-    if not isinstance(request_id, str) or REQUEST_ID_RE.fullmatch(request_id) is None:
-        raise ValueError(f"invalid request id: {request_id!r}")
-    return request_id
-
-
 def validate_expect_repo(expect_repo: str) -> str:
     """Return the expected ``owner/name`` repository, else raise.
 
@@ -891,79 +288,6 @@ def validate_expect_repo(expect_repo: str) -> str:
     if not isinstance(expect_repo, str) or EXPECT_REPO_RE.fullmatch(expect_repo) is None:
         raise ValueError(f"invalid expected repository: {expect_repo!r}")
     return expect_repo
-
-
-def argv_control(
-    container_id: str,
-    action: str,
-    *,
-    request_id: str,
-    n: int | str | None = None,
-    issue: int | str | None = None,
-    expect_repo: str | None = None,
-) -> list[str]:
-    """Argv for one Control action exec, addressed by container ID, never name.
-
-    Every value is validated first (the gateway does not trust its caller):
-    a bad value raises :class:`ValueError` before any argv exists. Each of
-    ``--request-id=<id>`` and ``--expect-repo=<value>`` is a single argv
-    element, and ``--expect-repo`` is always last when given. Runs as
-    ``--user agent`` like telemetry and calls ``agentctl`` by absolute path.
-    """
-    validate_container_id(container_id)
-    validate_control_action(action)
-    validate_request_id(request_id)
-    if action == "stop_after":
-        tail = ["stop", "--after", str(validate_control_n(n)), f"--request-id={request_id}"]
-    elif action == "next_issue":
-        tail = [
-            "next",
-            "issue",
-            str(validate_control_issue(issue)),
-            f"--request-id={request_id}",
-        ]
-    else:
-        if n is not None or issue is not None:
-            raise ValueError(f"control action {action!r} takes no parameter")
-        if action == "stop":
-            tail = ["stop", f"--request-id={request_id}"]
-        elif action == "resume":
-            tail = ["resume", f"--request-id={request_id}"]
-        else:  # handoff
-            tail = ["handoff", "now", f"--request-id={request_id}"]
-    if expect_repo is not None:
-        validate_expect_repo(expect_repo)
-        tail.append(f"--expect-repo={expect_repo}")
-    return [
-        "docker",
-        "exec",
-        "--user",
-        AGENT_USER,
-        container_id,
-        AGENTCTL_PATH,
-        *tail,
-    ]
-
-
-def argv_command_status(container_id: str, request_id: str) -> list[str]:
-    """Argv for one read-only ``agentctl command <id>`` status exec.
-
-    Both values are validated first: a bad value raises :class:`ValueError`
-    before any argv exists. Runs as ``--user agent`` and calls ``agentctl``
-    by absolute path, like every other exec.
-    """
-    validate_container_id(container_id)
-    validate_request_id(request_id)
-    return [
-        "docker",
-        "exec",
-        "--user",
-        AGENT_USER,
-        container_id,
-        AGENTCTL_PATH,
-        "command",
-        request_id,
-    ]
 
 
 def argv_contract_mutation(
@@ -1262,7 +586,8 @@ def parse_ps_output(output: str) -> list[ManagedInstance]:
     Compose one-off containers and the dashboard's own Offline Read helper
     containers (marker label) are ignored. A row carrying the contract
     label takes the contract path (the contract label wins over the legacy
-    role label); every other row keeps the legacy path. A contract row
+    role label); every other row is an unsupported row that is never polled
+    (ADR 0018). A contract row
     with a malformed instance name, a missing exec user, or a privileged
     exec user is kept as a misconfigured row that is never polled. Rows
     sharing one address — including a legacy container name equal to a
@@ -1294,7 +619,10 @@ def parse_ps_output(output: str) -> list[ManagedInstance]:
         if contract == "":
             instances.append(
                 ManagedInstance(
-                    name=name, container_id=container_id, raw_state=raw_state
+                    name=name,
+                    container_id=container_id,
+                    raw_state=raw_state,
+                    note=UNSUPPORTED_NO_CONTRACT_LABEL,
                 )
             )
             continue
