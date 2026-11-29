@@ -1006,6 +1006,19 @@ def _cell(view: FigureView) -> tuple[str, str]:
     return view.text, view.basis
 
 
+def _cache_cell(view: FigureView) -> tuple[str, str]:
+    """The fleet-matrix Cache hit rate cell: like ``_cell`` but keeps ``na``.
+
+    The cockpit renders the gauge view (which already keeps the
+    not-applicable state); the matrix renders the text/basis pair, so the
+    pair needs the same mapping or ``not applicable`` would read as
+    ``unavailable`` there. Other figures keep the generic mapping.
+    """
+    if view.state == "na":
+        return view.text, view.basis
+    return _cell(view)
+
+
 def _dto_number(fig: Any) -> int | float | None:
     """The numeric value of a usable figure DTO, else none."""
     if figure_view(fig).state != "value":
@@ -1211,29 +1224,13 @@ def read_attempt_gauge(
     ):
         context_continuations = int(cont_num)
 
-    # Cache hit rate is main-only: from the main origin cell when the
-    # backend reports per-origin spend, else the reported figure (which the
-    # backend already scopes to the main conversation).
+    # Cache hit rate is the backend's reported figure (the contract already
+    # scopes it to the main conversation, spec 9.2/16): the dashboard never
+    # derives a ratio from the per-origin ``main`` bucket numbers, whose
+    # convention is undefined until agent-operator-contract#50. A missing or
+    # unavailable figure reads as unknown, never as a locally derived ratio.
     cache_view = _gauge_view(figures.get("cache_hit_rate"))
     by_origin_raw = budget.by_origin
-    if isinstance(by_origin_raw, dict) and "main" in by_origin_raw:
-        main = by_origin_raw["main"]
-        main_inputs = [_dto_number(getattr(main, field, None)) for field in (
-            "input_tokens",
-            "cache_read_tokens",
-            "cache_write_tokens",
-        )]
-        if all(value is not None for value in main_inputs):
-            denom = sum(main_inputs)  # type: ignore[arg-type]
-            if denom > 0:
-                main_rate = main_inputs[1] / denom  # type: ignore[operator]
-                main_basis = figure_view(getattr(main, "cache_read_tokens", None)).basis
-                cache_view = FigureView(
-                    f"{main_rate * 100:.0f}%",
-                    main_basis or "measured",
-                    "ratio",
-                    "value",
-                )
 
     # Spend by origin: bucket sums of the usable cells; Effective and Cost
     # are the budget totals, never a sum that could drift from them.
@@ -1302,7 +1299,7 @@ def read_attempt_gauge(
     else:
         context_compared_text = UNKNOWN
     turns_text, turns_basis = _cell(turns_view)
-    cache_text, cache_basis = _cell(cache_view)
+    cache_text, cache_basis = _cache_cell(cache_view)
 
     tokens = tuple(
         OptionalFigureView(

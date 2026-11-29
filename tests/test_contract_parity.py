@@ -908,3 +908,171 @@ def test_fetch_members_retries_a_torn_read_once():
     result = asyncio.run(fetch_members(fetch, ["events.jsonl"]))
     assert result.ok
     assert replies == []
+
+
+# --- Cache hit rate: the backend's figure wins over the main cell ---------
+
+
+_KEEP = object()
+
+
+def _inclusive_main_contract(*, cache_figure=_KEEP):
+    """A coding-agent-shaped snapshot: cache-inclusive main cell (issue #123).
+
+    ``input_tokens`` already counts the cache buckets (6,866,911 in,
+    6,438,866 back out), so a locally derived
+    ``read / (input + read + write)`` ratio would read ~48%.
+    """
+    result = _contract_result(now=time.time())
+    result["current_attempt"]["budget"]["by_origin"] = {
+        "main": {
+            "input_tokens": _fig(6866911, "tokens"),
+            "cache_read_tokens": _fig(6438866, "tokens"),
+            "cache_write_tokens": _fig(0, "tokens"),
+            "output_tokens": _fig(1, "tokens"),
+            "effective_tokens": _fig(2, "tokens"),
+            "cost_usd": _fig(1.0, "usd"),
+        }
+    }
+    figures = result["current_attempt"]["figures"]
+    if cache_figure is None:
+        figures.pop("cache_hit_rate", None)
+    elif cache_figure is not _KEEP:
+        figures["cache_hit_rate"] = cache_figure
+    return result
+
+
+def _cache_dd(body: str) -> str:
+    """The cockpit 04 module's Cache hit rate value markup."""
+    module = body.partition("04 // Current attempt")[2].partition("</section>")[0]
+    row = module.partition("<dt>Cache hit rate</dt>")[2]
+    return row.partition("</div>")[0]
+
+
+def _cache_cell(row: str) -> str:
+    """The fleet-matrix Cache hit rate cell (the last figure cell)."""
+    cells = re.findall(r'<div class="figure">.*?</div>', row, re.S)
+    assert len(cells) == 4, cells
+    return cells[-1]
+
+
+def test_cache_hit_rate_shows_the_reported_figure_not_a_main_cell_ratio():
+    """The backend reported 0.9377 measured: both surfaces read 94%."""
+    contract = _inclusive_main_contract(
+        cache_figure=_fig(0.9377, "ratio", "measured")
+    )
+    detail = read_contract_snapshot(contract)
+    assert detail is not None and detail.current is not None
+    gauge = detail.current.gauge
+    assert gauge.cache_hit.text == "94%"
+    assert gauge.cache_hit.basis == "measured"
+    assert (gauge.cache_text, gauge.cache_basis) == ("94%", "measured")
+
+    client, _ = _make_client(contract=contract)
+    matrix = _matrix_row(client.get("/").text, "web-0")
+    assert _cache_cell(matrix) == (
+        '<div class="figure">94% <span class="basis">measured</span></div>'
+    )
+    assert "48%" not in matrix
+    cockpit = _cache_dd(client.get("/instances/web-0").text)
+    assert "94%" in cockpit and "measured" in cockpit
+    assert "48%" not in cockpit
+    # The Spend by origin buckets still sum the main cell as reported.
+    spend = _spend_table(client.get("/instances/web-0").text)
+    assert "6,866,911" in spend and "6,438,866" in spend
+    # The legacy path renders its own reported Cache hit rate element,
+    # byte-for-byte unchanged in layout and count.
+    legacy = _matrix_row(client.get("/").text, "legacy-0")
+    assert legacy.count('<div class="figure">') == matrix.count('<div class="figure">')
+    assert _cache_cell(legacy) == (
+        '<div class="figure">86% <span class="basis">measured</span></div>'
+    )
+
+
+def test_cache_hit_rate_zero_is_a_value_not_unknown():
+    """A usable 0.0 renders 0% measured, never unknown."""
+    contract = _inclusive_main_contract(cache_figure=_fig(0.0, "ratio", "measured"))
+    detail = read_contract_snapshot(contract)
+    assert detail is not None and detail.current is not None
+    gauge = detail.current.gauge
+    assert gauge.cache_hit.text == "0%"
+    assert gauge.cache_hit.state == "value"
+    assert (gauge.cache_text, gauge.cache_basis) == ("0%", "measured")
+
+    client, _ = _make_client(contract=contract)
+    assert "0%" in _cache_cell(_matrix_row(client.get("/").text, "web-0"))
+    assert "unknown" not in _cache_cell(_matrix_row(client.get("/").text, "web-0"))
+    cockpit = _cache_dd(client.get("/instances/web-0").text)
+    assert "0%" in cockpit and "unknown" not in cockpit
+
+
+def test_cache_hit_rate_keeps_the_reported_estimated_basis():
+    """An estimated ratio keeps its basis instead of normalizing to measured."""
+    contract = _inclusive_main_contract(
+        cache_figure=_fig(0.5, "ratio", "estimated")
+    )
+    detail = read_contract_snapshot(contract)
+    assert detail is not None and detail.current is not None
+    gauge = detail.current.gauge
+    assert (gauge.cache_hit.text, gauge.cache_hit.basis) == ("50%", "estimated")
+    assert (gauge.cache_text, gauge.cache_basis) == ("50%", "estimated")
+
+    client, _ = _make_client(contract=contract)
+    cell = _cache_cell(_matrix_row(client.get("/").text, "web-0"))
+    assert "50%" in cell and "estimated" in cell
+    cockpit = _cache_dd(client.get("/instances/web-0").text)
+    assert "50%" in cockpit and "estimated" in cockpit
+
+
+def test_cache_hit_rate_absent_with_a_main_cell_renders_unknown():
+    """No reported figure: unknown/unavailable, never a derived ratio."""
+    detail = read_contract_snapshot(_inclusive_main_contract(cache_figure=None))
+    assert detail is not None and detail.current is not None
+    gauge = detail.current.gauge
+    assert gauge.cache_hit.state == "unknown"
+    assert (gauge.cache_text, gauge.cache_basis) == ("unavailable", "")
+
+    client, _ = _make_client(contract=_inclusive_main_contract(cache_figure=None))
+    assert _cache_cell(_matrix_row(client.get("/").text, "web-0")) == (
+        '<div class="figure">unavailable</div>'
+    )
+    cockpit = _cache_dd(client.get("/instances/web-0").text)
+    assert "unknown" in cockpit and "%" not in cockpit
+
+
+def test_cache_hit_rate_unavailable_with_a_main_cell_renders_unknown():
+    """An explicitly unavailable figure reads like a missing one."""
+    unavailable = _fig(None, "ratio", "unavailable", "no cache counters")
+    detail = read_contract_snapshot(
+        _inclusive_main_contract(cache_figure=unavailable)
+    )
+    assert detail is not None and detail.current is not None
+    gauge = detail.current.gauge
+    assert gauge.cache_hit.state == "unknown"
+    assert (gauge.cache_text, gauge.cache_basis) == ("unavailable", "")
+
+    client, _ = _make_client(
+        contract=_inclusive_main_contract(cache_figure=unavailable)
+    )
+    assert _cache_cell(_matrix_row(client.get("/").text, "web-0")) == (
+        '<div class="figure">unavailable</div>'
+    )
+    cockpit = _cache_dd(client.get("/instances/web-0").text)
+    assert "unknown" in cockpit and "%" not in cockpit
+
+
+def test_cache_hit_rate_not_applicable_is_preserved_on_both_surfaces():
+    """An explicit not_applicable state is neither unknown nor a percent."""
+    na = _fig(None, "ratio", "not_applicable")
+    detail = read_contract_snapshot(_inclusive_main_contract(cache_figure=na))
+    assert detail is not None and detail.current is not None
+    gauge = detail.current.gauge
+    assert gauge.cache_hit.state == "na"
+    assert (gauge.cache_text, gauge.cache_basis) == ("not applicable", "")
+
+    client, _ = _make_client(contract=_inclusive_main_contract(cache_figure=na))
+    assert _cache_cell(_matrix_row(client.get("/").text, "web-0")) == (
+        '<div class="figure">not applicable</div>'
+    )
+    cockpit = _cache_dd(client.get("/instances/web-0").text)
+    assert "not applicable" in cockpit and "%" not in cockpit
