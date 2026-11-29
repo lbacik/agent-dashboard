@@ -1183,7 +1183,10 @@ def create_app(
                         file_error or f"{file} is not in the Attempt archive"
                     )
                 data = files[file]
-                return data[:ACTIVITY_EVIDENCE_CAP], len(data) > ACTIVITY_EVIDENCE_CAP
+                return (
+                    data[:ARTIFACT_PREVIEW_CAP],
+                    len(data) > ARTIFACT_PREVIEW_CAP,
+                )
 
             view = await preview_view(activity, read_member, datetime.now(UTC))
             return page(
@@ -1330,7 +1333,7 @@ def create_app(
         """
         if "preset" in params or ("from" in params and "to" in params):
             return parse_range(params)
-        window = params.get("window", DEFAULT_WINDOW)
+        window = params.get("window", "all")
         if window in ("7", "7d"):
             return parse_range({"preset": "7d"})
         if window in ("30", "30d"):
@@ -1343,15 +1346,16 @@ def create_app(
     async def instance_history(request: Request, name: str) -> Response:
         """Attempt history page: one row per implementation attempt, newest first.
 
-        Static with manual refresh (no stream subscription): the summaries
-        for all attempts are read on demand with a single gateway exec for
-        running instances, or a ``docker cp`` tree copy for stopped ones.
-        The page accepts the drawer's ranges (``preset=24h|7d|30d|90d|all``
-        or an inclusive UTC ``from``/``to`` date span) plus the legacy
-        ``window=7|30|all`` links; the table and every chart show only the
-        selected range. An unknown instance, a gone volume, an unreadable
-        log and an unrecognised layout each render a clear message with
-        status 200, never an error.
+        Static with manual refresh (no stream subscription): attempt
+        summaries are read on demand via the contract ``attempts list``
+        (one gateway exec while running, the offline helper while
+        stopped). The page accepts the drawer's ranges
+        (``preset=24h|7d|30d|90d|all`` or an inclusive UTC ``from``/``to``
+        date span) plus legacy ``window=7|30|all`` links mapped onto the
+        matching preset; the table and every chart show only the selected
+        range. An unknown instance, an unsupported row, a gone volume, an
+        unreadable log and an unrecognised layout each render a clear
+        message with status 200, never an error.
         """
         spec = _history_spec(request.query_params)
         rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
@@ -1383,641 +1387,50 @@ def create_app(
                 None,
                 f"Unknown Managed instance {name!r}: it is unknown or was removed.",
             )
-        if is_contract_row(row):
-            # Contract instances page ``attempts list`` (newest first)
-            # through the shared history reader: online while running,
-            # offline through the helper while stopped. Paging stops at
-            # the first Attempt starting before the selected range;
-            # ``All`` stops at the configured cap with a visible
-            # "showing newest N" note. Malformed or unknown replies
-            # render a clear message with status 200, never an error.
-            if not row.exec_user:
-                return history_page(
-                    row,
-                    None,
-                    "Attempt list is unavailable for this instance: "
-                    "its exec user is missing.",
-                )
-            now_ts = time.time()
-            if row.state != "running":
-                offline_result, offline_error = await _offline_history(
-                    row, spec, now_ts
-                )
-                if offline_error is not None:
-                    return history_page(row, None, offline_error)
-                assert offline_result is not None
-                contracted = offline_result
-            else:
-                contracted = await collect_contract_history(
-                    gw,
-                    row.container_id,
-                    row.exec_user,
-                    spec,
-                    now=now_ts,
-                    cap=cfg.contract_history_cap,
-                    instance_name=name,
-                )
-                if not contracted.ok:
-                    return history_page(row, None, contracted.error)
+        if not is_readable_contract_row(row):
+            return history_page(row, None, UNSUPPORTED_ROW_MESSAGE)
+        # Contract instances page ``attempts list`` (newest first)
+        # through the shared history reader: online while running,
+        # offline through the helper while stopped. Paging stops at
+        # the first Attempt starting before the selected range;
+        # ``All`` stops at the configured cap with a visible
+        # "showing newest N" note. Malformed or unknown replies
+        # render a clear message with status 200, never an error.
+        if not row.exec_user:
             return history_page(
                 row,
-                contracted,
                 None,
-                contract=True,
-                clegend=contract_legend(contracted.summaries),
-                shape_glyphs=dict(SHAPE_GLYPHS),
+                "Attempt list is unavailable for this instance: "
+                "its exec user is missing.",
             )
-        # Stopped containers cannot run ``docker exec``: their Attempt log
-        # list arrives through a ``docker cp`` tree copy parsed on the
-        # dashboard side, with the same tolerance rules as the exec reader.
-        # A missing tree (a gone volume, or an instance that never wrote
-        # logs) renders a clear message, never an error.
-        # Summaries are always read in full (window ``all``) and cut to the
-        # selected range, so presets and custom spans share one code path.
         now_ts = time.time()
-        if row.state == "running":
-            try:
-                exec_result = await gw.attempt_history(row.container_id)
-            except (GatewayError, ValueError) as exc:
-                return history_page(
-                    row, None, f"Could not read the Attempt log: {exc}"
-                )
-            full = read_history(
-                exec_result.stdout, exec_result.returncode, now=now_ts, window="all"
+        if row.state != "running":
+            offline_result, offline_error = await _offline_history(
+                row, spec, now_ts
             )
+            if offline_error is not None:
+                return history_page(row, None, offline_error)
+            assert offline_result is not None
+            contracted = offline_result
         else:
-            try:
-                tree = await gw.copy_logs(row.container_id)
-            except FileNotFoundError:
-                return history_page(
-                    row,
-                    None,
-                    "Attempt logs are unavailable for this instance: "
-                    "its volume is gone or it holds no logs.",
-                )
-            except (GatewayError, ValueError) as exc:
-                return history_page(
-                    row, None, f"Could not read the Attempt log: {exc}"
-                )
-            full = read_stopped_history(tree, now=now_ts, window="all")
-        if not full.ok:
-            return history_page(row, None, full.error)
-        result = apply_range(full, spec, now_ts)
-        # Charts count only attempts with a usable summary: runs whose
-        # attempt.json is missing or unparsable stay in the table (so the
-        # Attempt log stays reachable) but never feed the charts.
-        charted = tuple(s for s in result.summaries if s.has_summary)
-        if spec.is_custom:
-            assert spec.start is not None and spec.end is not None
-            chart_span: tuple[str, str] | None = (
-                spec.start.isoformat(),
-                spec.end.isoformat(),
+            contracted = await collect_contract_history(
+                gw,
+                row.container_id,
+                row.exec_user,
+                spec,
+                now=now_ts,
+                cap=cfg.contract_history_cap,
+                instance_name=name,
             )
-            chart_window = "all"
-        else:
-            chart_span = None
-            chart_window = spec.preset
-        buckets = outcomes_per_day(
-            charted, now=now_ts, window=chart_window, span=chart_span
-        )
-        points = timeline_points(charted)
-        peak = max((b.total for b in buckets), default=0)
-        if peak >= 2:
-            y_ticks = [0, (peak + 1) // 2, peak]
-        elif peak == 1:
-            y_ticks = [0, 1]
-        else:
-            y_ticks = []
-        # X labels stay readable: show at most ~14 day ticks.
-        label_every = max(1, -(-len(buckets) // 14))
-        cost_points = cost_per_attempt(charted)
-        cumulative = cumulative_cost_per_day(
-            charted, now=now_ts, window=chart_window, span=chart_span
-        )
-        scatter = duration_vs_cost(charted)
-        totals = cost_totals(charted)
-        threshold = cost_soft_threshold(charted)
-        cost_peak = (
-            max(
-                [p.cost_value for p in cost_points]
-                + ([threshold] if threshold is not None else [])
-            )
-            if cost_points
-            else 0.0
-        )
-        if cost_peak > 0:
-            cost_ticks = [
-                (0.0, format_cost(0)),
-                (0.5, format_cost(cost_peak / 2)),
-                (1.0, format_cost(cost_peak)),
-            ]
-        else:
-            cost_ticks = []
-        cum_peak = max((d.cumulative for d in cumulative), default=0.0)
-        if cum_peak > 0:
-            cum_ticks = [
-                (0.0, format_cost(0)),
-                (0.5, format_cost(cum_peak / 2)),
-                (1.0, format_cost(cum_peak)),
-            ]
-        else:
-            cum_ticks = []
-        scatter_cost_peak = max((p.cost_value for p in scatter), default=0.0)
-        scatter_cost_ticks = (
-            [
-                (0.0, format_cost(0)),
-                (0.5, format_cost(scatter_cost_peak / 2)),
-                (1.0, format_cost(scatter_cost_peak)),
-            ]
-            if scatter_cost_peak > 0
-            else []
-        )
-        scatter_dur_peak = max((p.duration_value for p in scatter), default=0.0)
-        scatter_dur_ticks = (
-            [
-                (0.0, format_duration(0)),
-                (0.5, format_duration(scatter_dur_peak / 2)),
-                (1.0, format_duration(scatter_dur_peak)),
-            ]
-            if scatter_dur_peak > 0
-            else []
-        )
-        cum_label_every = max(1, -(-len(cumulative) // 14))
-        token_points = tokens_per_attempt(charted)
-        share_points = cache_share_per_attempt(charted)
-        token_missing = missing_token_count(charted)
-        token_peak = max((p.total for p in token_points), default=0.0)
-        if token_peak > 0:
-            token_ticks = [
-                (0.0, format_tokens(0)),
-                (0.5, format_tokens(token_peak / 2)),
-                (1.0, format_tokens(token_peak)),
-            ]
-        else:
-            token_ticks = []
-        share_ticks = (
-            [(0.0, "0%"), (0.5, "50%"), (1.0, "100%")] if share_points else []
-        )
+            if not contracted.ok:
+                return history_page(row, None, contracted.error)
         return history_page(
             row,
-            result,
+            contracted,
             None,
-            **{
-                "buckets": buckets,
-                "bucket_peak": peak,
-                "label_every": label_every,
-                "points": points,
-                "legend": outcome_legend(charted),
-                "undated": undated_count(charted),
-                "chart_keys": list(OUTCOME_ORDER),
-                "chart_labels": dict(OUTCOME_LABELS),
-                "shape_glyphs": dict(SHAPE_GLYPHS),
-                "y_ticks": y_ticks,
-                "cost_points": cost_points,
-                "cost_peak": cost_peak,
-                "cost_ticks": cost_ticks,
-                "cost_threshold": threshold,
-                "cost_threshold_text": format_cost(threshold)
-                if threshold is not None
-                else None,
-                "cumulative": cumulative,
-                "cum_peak": cum_peak,
-                "cum_ticks": cum_ticks,
-                "cum_label_every": cum_label_every,
-                "scatter": scatter,
-                "scatter_cost_ticks": scatter_cost_ticks,
-                "scatter_dur_ticks": scatter_dur_ticks,
-                "cost_total_text": format_cost(totals.total),
-                "cost_with_count": totals.with_cost,
-                "cost_missing": totals.missing,
-                "token_points": token_points,
-                "token_peak": token_peak,
-                "token_ticks": token_ticks,
-                "token_missing": token_missing,
-                "token_categories": list(TOKEN_CATEGORIES),
-                "share_points": share_points,
-                "share_ticks": share_ticks,
-                "share_definition": CACHE_READ_SHARE_DEFINITION,
-            },
-        )
-
-    @app.get(
-        "/instances/{name}/attempts/{issue}/{started}/progress",
-        response_class=HTMLResponse,
-    )
-    async def attempt_progress(
-        request: Request, name: str, issue: str, started: str
-    ) -> Response:
-        """Attempt progress chart: turns and budget over elapsed time.
-
-        Static with manual refresh (no stream subscription): the kept
-        events for one attempt are read on demand with a single gateway
-        exec for running instances, or a ``docker cp`` run copy for
-        stopped ones. An unknown instance, a gone volume, an invalid
-        reference, an unreadable log and an unrecognised layout each
-        render a clear message with status 200, never an error. An
-        attempt without limit readings renders a "no progress data" note;
-        an active attempt renders its partial chart with a still-running
-        note.
-        """
-
-        def progress_page(
-            row,
-            error: str | None,
-            result=None,
-            series=None,
-            status: int = 200,
-            **extra,
-        ) -> Response:
-            if result is not None and result.started_at:
-                label_issue: int | str = result.issue
-                label_started = result.started_at
-            else:
-                label_issue = issue
-                label_started = started
-            try:
-                number, dash_started = validate_attempt_ref(issue, started)
-                attempt_url = (
-                    f"/instances/{quote(name, safe='')}"
-                    f"/attempts/{quote(str(number), safe='')}"
-                    f"/{quote(dash_started, safe='')}"
-                )
-            except ValueError:
-                attempt_url = (
-                    f"/instances/{quote(name, safe='')}"
-                    f"/attempts/{quote(str(issue), safe='')}"
-                    f"/{quote(str(started), safe='')}"
-                )
-            return templates.TemplateResponse(
-                request,
-                "progress.html",
-                {
-                    **context(request),
-                    "row": row,
-                    "name": name,
-                    "issue": issue,
-                    "started": started,
-                    "result": result,
-                    "series": series,
-                    "error": error,
-                    "breadcrumbs": attempt_progress_trail(
-                        name, label_issue, label_started, attempt_url
-                    ),
-                    **extra,
-                },
-                status_code=status,
-            )
-
-        rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
-        row = find_row(rows, name)
-        if row is None:
-            return progress_page(
-                None,
-                f"Unknown Managed instance {name!r}: it is unknown or was removed.",
-            )
-        if is_contract_row(row):
-            return progress_page(row, CONTRACT_WIDGET_MESSAGE, status=404)
-        try:
-            number, dash_started = validate_attempt_ref(issue, started)
-        except ValueError as exc:
-            return progress_page(row, f"Invalid attempt reference: {exc}")
-        # Stopped containers cannot run ``docker exec``: their events
-        # arrive through a ``docker cp`` run copy parsed on the dashboard
-        # side, with the same tolerance rules as the exec reader.
-        if row.state == "running":
-            try:
-                exec_result = await gw.attempt_events(
-                    row.container_id, number, dash_started
-                )
-            except (GatewayError, ValueError) as exc:
-                return progress_page(row, f"Could not read the Attempt log: {exc}")
-            result = read_progress(
-                exec_result.stdout,
-                exec_result.returncode,
-                issue=number,
-                started=dash_started,
-            )
-        else:
-            try:
-                tree = await gw.copy_run(row.container_id, number, dash_started)
-            except FileNotFoundError:
-                return progress_page(
-                    row,
-                    "Attempt not found in this instance: "
-                    "its volume is gone or the attempt is no longer stored.",
-                )
-            except (GatewayError, ValueError) as exc:
-                return progress_page(row, f"Could not read the Attempt log: {exc}")
-            result = read_stopped_progress(
-                tree, issue=number, started=dash_started
-            )
-        if not result.ok:
-            return progress_page(row, result.error, result=result)
-        series = progress_series(result)
-        handoff_points = []
-        if series is not None:
-            placed = [m for m in result.handoffs if m.elapsed is not None]
-            handoff_points = [
-                {
-                    "frac": frac,
-                    "name": mark.name,
-                    "timestamp_text": mark.timestamp_text,
-                }
-                for mark, frac in zip(placed, series.handoff_fracs)
-            ]
-        y_ticks = [(0.0, "0"), (0.5, "50%"), (1.0, "100%")]
-        return progress_page(
-            row,
-            None,
-            result=result,
-            series=series,
-            handoff_points=handoff_points,
-            y_ticks=y_ticks,
-            x_max_text=format_duration(series.x_max) if series is not None else None,
-            turns_peak_text=(
-                format_tokens(int(series.turns_peak))
-                if series is not None and series.turns_peak
-                else None
-            ),
-            budget_peak_text=(
-                format_tokens(series.budget_peak)
-                if series is not None and series.budget_peak
-                else None
-            ),
-            max_budget_text=(
-                format_tokens(result.limits.max_budget_tokens)
-                if result.limits.max_budget_tokens
-                else None
-            ),
-            soft_threshold_text=(
-                format_tokens(result.limits.soft_threshold_tokens)
-                if result.limits.soft_threshold_tokens
-                else None
-            ),
-        )
-
-    @app.get(
-        "/instances/{name}/attempts/{issue}/{started}",
-        response_class=HTMLResponse,
-    )
-    async def attempt_log_page(
-        request: Request, name: str, issue: str, started: str
-    ) -> Response:
-        """Attempt log page: header plus the full ordered event stream.
-
-        Static with manual refresh (no stream subscription): one attempt's
-        summary and events are read on demand with a single gateway exec
-        for running instances, or a ``docker cp`` run copy for stopped
-        ones. An unknown instance, a gone volume, an invalid reference, an
-        unreadable log and an unrecognised layout each render a clear
-        message with status 200, never an error. The stream is server-paged
-        at 200 rows.
-        """
-
-        def log_page(
-            row,
-            error: str | None,
-            result=None,
-            dash_started: str = "",
-            page_events=(),
-            page_num: int = 1,
-            pages: int = 1,
-            file_mb_text: str | None = None,
-            level_value: str = "",
-            event_value: str = "",
-            q_value: str = "",
-            event_name_options: tuple = (),
-            level_option_values: tuple = (),
-            filtered_total: int = 0,
-            has_filters: bool = False,
-            attempt_url: str = "",
-            reset_url: str = "",
-            refresh_url: str = "",
-            prev_url: str | None = None,
-            next_url: str | None = None,
-            pair_files: dict | None = None,
-            command_logs: tuple[str, ...] = (),
-            status: int = 200,
-        ) -> Response:
-            if result is not None:
-                label_issue: int | str = result.issue
-                label_started = result.started_at
-            else:
-                label_issue = issue
-                label_started = started
-            return templates.TemplateResponse(
-                request,
-                "attempt_log.html",
-                {
-                    **context(request),
-                    "row": row,
-                    "name": name,
-                    "issue": issue,
-                    "started": started,
-                    "dash_started": dash_started,
-                    "result": result,
-                    "error": error,
-                    "breadcrumbs": attempt_trail(
-                        name, label_issue, label_started
-                    ),
-                    "command_logs": command_logs,
-                    "page_events": page_events,
-                    "page_num": page_num,
-                    "pages": pages,
-                    "file_mb_text": file_mb_text,
-                    "level_value": level_value,
-                    "event_value": event_value,
-                    "q_value": q_value,
-                    "event_name_options": event_name_options,
-                    "level_option_values": level_option_values,
-                    "filtered_total": filtered_total,
-                    "has_filters": has_filters,
-                    "attempt_url": attempt_url,
-                    "reset_url": reset_url,
-                    "refresh_url": refresh_url,
-                    "prev_url": prev_url,
-                    "next_url": next_url,
-                    "pair_files": pair_files or {},
-                },
-                status_code=status,
-            )
-
-        def attempt_base_url(dash: str) -> str:
-            """The filter-free Attempt log URL: filters live in the query."""
-            base = (
-                f"/instances/{quote(name, safe='')}"
-                f"/attempts/{quote(issue, safe='')}"
-            )
-            if dash:
-                base += f"/{quote(dash, safe='')}"
-            return base
-
-        rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
-        row = find_row(rows, name)
-        if row is None:
-            base_url = attempt_base_url("")
-            return log_page(
-                None,
-                f"Unknown Managed instance {name!r}: it is unknown or was removed.",
-                attempt_url=base_url,
-                reset_url=base_url,
-                refresh_url=base_url,
-            )
-        if is_contract_row(row):
-            base_url = attempt_base_url("")
-            return log_page(
-                row,
-                CONTRACT_WIDGET_MESSAGE,
-                attempt_url=base_url,
-                reset_url=base_url,
-                refresh_url=base_url,
-                status=404,
-            )
-        try:
-            number, dash = validate_attempt_ref(issue, started)
-        except ValueError as exc:
-            base_url = attempt_base_url("")
-            return log_page(
-                row,
-                f"Invalid attempt reference: {exc}",
-                attempt_url=base_url,
-                reset_url=base_url,
-                refresh_url=base_url,
-            )
-        base_url = attempt_base_url(dash)
-        # Stopped containers cannot run ``docker exec``: the header, the
-        # event stream and the file listing arrive through a ``docker cp``
-        # run copy parsed on the dashboard side, with the same tolerance
-        # rules as the exec readers. A missing run directory (a gone
-        # volume, or an attempt no longer stored) renders a clear message.
-        if row.state == "running":
-            try:
-                exec_result = await gw.attempt_log(row.container_id, number, dash)
-            except (GatewayError, ValueError) as exc:
-                return log_page(
-                    row,
-                    f"Could not read the Attempt log: {exc}",
-                    dash_started=dash,
-                    attempt_url=base_url,
-                    reset_url=base_url,
-                    refresh_url=base_url,
-                )
-            try:
-                run_files = await gw.list_run_files(row.container_id, number, dash)
-            except (GatewayError, ValueError, FileNotFoundError):
-                run_files = []
-            result = read_attempt_log(
-                exec_result.stdout,
-                exec_result.returncode,
-                issue=number,
-                started=dash,
-            )
-        else:
-            try:
-                tree = await gw.copy_run(row.container_id, number, dash)
-            except FileNotFoundError:
-                return log_page(
-                    row,
-                    "Attempt not found in this instance: "
-                    "its volume is gone or the attempt is no longer stored.",
-                    dash_started=dash,
-                    attempt_url=base_url,
-                    reset_url=base_url,
-                    refresh_url=base_url,
-                )
-            except (GatewayError, ValueError) as exc:
-                return log_page(
-                    row,
-                    f"Could not read the Attempt log: {exc}",
-                    dash_started=dash,
-                    attempt_url=base_url,
-                    reset_url=base_url,
-                    refresh_url=base_url,
-                )
-            result, run_files = read_stopped_attempt_log(
-                tree, issue=number, started=dash
-            )
-        command_logs = tuple(
-            sorted(
-                name
-                for name in run_files
-                if isinstance(name, str) and COMMAND_LOG_RE.fullmatch(name) is not None
-            )
-        )
-        if not result.ok:
-            return log_page(
-                row,
-                result.error,
-                result=result,
-                dash_started=dash,
-                file_mb_text=format_file_mb(result.file_size),
-                attempt_url=base_url,
-                reset_url=base_url,
-                refresh_url=base_url,
-                command_logs=command_logs,
-            )
-        params = request.query_params
-        raw_level = params.get("level", "")
-        raw_event = params.get("event", "")
-        raw_q = params.get("q", "")
-        # A stripped ``all`` reads as no filtering, so the selects' "All"
-        # option and a hand-typed ``?level=all`` agree.
-        level_value = raw_level.strip()
-        event_value = raw_event.strip()
-        q_value = raw_q.strip()
-        if level_value.lower() == "all":
-            level_value = ""
-        if event_value.lower() == "all":
-            event_value = ""
-        names = event_names(result.events)
-        levels = level_options(result.events)
-        # FIFO pairing runs over the full stream before filtering and
-        # paging, so a pair link works across pages and filters.
-        pair_files_map = paired_files(result.events, pair_tool_calls(result.events))
-        filtered = filter_events(
-            result.events, level=level_value, event=event_value, q=q_value
-        )
-        page_events, page_num, pages = paginate(
-            filtered, params.get("page", "1")
-        )
-
-        def page_url(number: int | None) -> str:
-            """One paging/refresh link: the active filters plus one page."""
-            query: dict[str, str] = {}
-            if level_value:
-                query["level"] = level_value
-            if event_value:
-                query["event"] = event_value
-            if q_value:
-                query["q"] = q_value
-            if number is not None:
-                query["page"] = str(number)
-            text = urlencode(query)
-            return base_url if not text else f"{base_url}?{text}"
-
-        return log_page(
-            row,
-            None,
-            result=result,
-            dash_started=dash,
-            page_events=page_events,
-            page_num=page_num,
-            pages=pages,
-            file_mb_text=format_file_mb(result.file_size),
-            level_value=level_value,
-            event_value=event_value,
-            q_value=q_value,
-            event_name_options=names,
-            level_option_values=levels,
-            filtered_total=len(filtered),
-            has_filters=bool(level_value or event_value or q_value),
-            attempt_url=base_url,
-            reset_url=base_url,
-            refresh_url=page_url(page_num if page_num > 1 else None),
-            prev_url=page_url(page_num - 1) if page_num > 1 else None,
-            next_url=page_url(page_num + 1) if page_num < pages else None,
-            pair_files=pair_files_map,
-            command_logs=command_logs,
+            contract=True,
+            clegend=contract_legend(contracted.summaries),
+            shape_glyphs=dict(SHAPE_GLYPHS),
         )
 
     # NOTE: the artifact routes must stay registered before the Attempt
@@ -2050,8 +1463,16 @@ def create_app(
                 404,
                 None,
             )
-        if not is_contract_row(row):
-            return (row, None, None, False, LEGACY_ATTEMPT_MESSAGE, 404, None)
+        if not is_readable_contract_row(row):
+            return (
+                row,
+                None,
+                None,
+                False,
+                UNSUPPORTED_ROW_MESSAGE,
+                404,
+                None,
+            )
         if not row.exec_user:
             return (
                 row,
@@ -2855,10 +2276,10 @@ def create_app(
                 reset_url=base,
                 refresh_url=base,
             )
-        if not is_contract_row(row):
+        if not is_readable_contract_row(row):
             return page(
                 row,
-                LEGACY_ATTEMPT_MESSAGE,
+                UNSUPPORTED_ROW_MESSAGE,
                 status=404,
                 attempt_url=base,
                 reset_url=base,
@@ -3287,156 +2708,6 @@ def create_app(
             action_mode=action_mode,
             unreferenced=unreferenced,
             manifest_download_url=manifest_download_url,
-        )
-
-    @app.get(
-        "/instances/{name}/attempts/{issue}/{started}/files/{file}",
-        response_class=HTMLResponse,
-    )
-    async def attempt_file_fragment(
-        request: Request, name: str, issue: str, started: str, file: str
-    ) -> Response:
-        """One Evidence file preview fragment, loaded under its event row.
-
-        The ``open`` (``reply`` for model responses) action on an event row
-        fetches this into the slot directly under the row; activating it
-        again closes the slot. The file name passes the read allow-list here
-        and again inside the gateway: a failure returns 404 without any
-        Docker call. Every other problem (unknown instance,
-        invalid reference, gateway error, missing file,
-        unrecognised tar shape) renders a clear message with status 200,
-        never an error. ``?raw=1`` shows the text as read; the default view
-        pretty-prints JSON and falls back to raw text past the 256 KiB cap
-        or for non-JSON content. All file text is untrusted agent output and
-        renders through autoescape only.
-        """
-
-        def fragment(error: str | None, status: int = 200, **extra) -> Response:
-            return templates.TemplateResponse(
-                request,
-                "_evidence.html",
-                {
-                    "request": request,
-                    "name": name,
-                    "issue": issue,
-                    "started": started,
-                    "error": error,
-                    **extra,
-                },
-                status_code=status,
-            )
-
-        def file_url(dash: str, filename: str, *, raw: bool = False) -> str:
-            base = (
-                f"/instances/{quote(name, safe='')}"
-                f"/attempts/{quote(issue, safe='')}"
-                f"/{quote(dash, safe='')}"
-                f"/files/{quote(filename, safe='')}"
-            )
-            return base + ("?raw=1" if raw else "")
-
-        try:
-            validate_log_file(file)
-        except ValueError:
-            return fragment(f"Unknown Evidence file {file!r}.", status=404)
-        rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
-        row = find_row(rows, name)
-        if row is None:
-            return fragment(
-                f"Unknown Managed instance {name!r}: it is unknown or was removed."
-            )
-        if is_contract_row(row):
-            return fragment(CONTRACT_WIDGET_MESSAGE, status=404)
-        # Evidence files arrive via ``docker cp``, which works on stopped
-        # containers too, so no running-instance guard is needed here.
-        try:
-            number, dash = validate_attempt_ref(issue, started)
-        except ValueError as exc:
-            return fragment(f"Invalid attempt reference: {exc}")
-        raw = request.query_params.get("raw") == "1"
-        try:
-            result = await gw.read_file(row.container_id, number, dash, file)
-        except FileNotFoundError:
-            return fragment(
-                f"Evidence file {file} was not found in this attempt."
-            )
-        except (GatewayError, ValueError) as exc:
-            return fragment(f"Could not show the Evidence file: {exc}")
-        if raw:
-            text = result.content.decode("utf-8", errors="replace")
-        else:
-            text = format_preview(file, result.content, result.truncated)
-        return fragment(
-            None,
-            filename=file,
-            size_text=f"{len(result.content)} B",
-            cap_text=f"{EVIDENCE_PREVIEW_CAP // 1024} KB",
-            total_size=result.total_size,
-            truncated=result.truncated,
-            raw=raw,
-            text=text,
-            raw_url=file_url(dash, file, raw=True),
-            formatted_url=file_url(dash, file),
-            download_url=file_url(dash, file) + "/download",
-        )
-
-    @app.get(
-        "/instances/{name}/attempts/{issue}/{started}/files/{file}/download",
-    )
-    async def attempt_file_download(
-        request: Request, name: str, issue: str, started: str, file: str
-    ) -> Response:
-        """Download one allow-listed file of an attempt in full, as an attachment.
-
-        The same ``read_file`` gateway operation as the inline preview but
-        with no cap, sent to the client as a chunked stream. The file name
-        passes the read allow-list first: a failure returns 404 without any
-        Docker call. Every other problem (unknown instance,
-        invalid reference, gateway error, missing file) renders a
-        clear message with status 200, never an error.
-        """
-        try:
-            validate_log_file(file)
-        except ValueError:
-            return PlainTextResponse(
-                f"Unknown Evidence file {file!r}.", status_code=404
-            )
-        rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
-        row = find_row(rows, name)
-        if row is None:
-            return PlainTextResponse(
-                f"Unknown Managed instance {name!r}: it is unknown or was removed."
-            )
-        if is_contract_row(row):
-            return PlainTextResponse(CONTRACT_WIDGET_MESSAGE, status_code=404)
-        # Evidence files arrive via ``docker cp``, which works on stopped
-        # containers too, so no running-instance guard is needed here.
-        try:
-            number, dash = validate_attempt_ref(issue, started)
-        except ValueError as exc:
-            return PlainTextResponse(f"Invalid attempt reference: {exc}")
-        try:
-            result = await gw.read_file(row.container_id, number, dash, file, cap=None)
-        except FileNotFoundError:
-            return PlainTextResponse(
-                f"Evidence file {file} was not found in this attempt."
-            )
-        except (GatewayError, ValueError) as exc:
-            return PlainTextResponse(f"Could not download the Evidence file: {exc}")
-        content = result.content
-
-        def chunks():
-            """Yield the uncapped file chunk by chunk to the client."""
-            for offset in range(0, len(content), 65536):
-                yield content[offset : offset + 65536]
-
-        return StreamingResponse(
-            chunks(),
-            media_type="application/octet-stream",
-            headers={
-                "Content-Disposition": f'attachment; filename="{file}"',
-                "X-Content-Type-Options": "nosniff",
-            },
         )
 
     @app.get("/fleet", response_class=HTMLResponse)
