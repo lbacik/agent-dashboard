@@ -1,22 +1,18 @@
-"""Attempt log page: header plus the full ordered event stream of one attempt.
+"""Attempt event rows: the shared event stream view models (ADR 0018).
 
-The gateway reads one implementation attempt's ``attempt.json`` summary and
-the whole ``agent_output.json`` event stream in a single exec call (see
-``gateway.ATTEMPT_LOG_SCRIPT``) and returns the raw stdout. This module
-parses that payload into framework-free view models for the
-``/instances/{name}/attempts/{issue}/{started}`` page: a tolerant header
-(every ``attempt.json`` key except ``started_at`` may be missing) and the
-full ordered event rows, server-paged at :data:`LOG_PAGE_SIZE` rows.
+The legacy Attempt log page and its gateway readers are retired. What
+remains is the pure event machinery the contract Activity and Attempt
+code reads: one ordered :class:`LogEvent` row per stream line (never
+raising: garbage becomes a synthetic row), Evidence reference parsing
+with the read allow-list, stream filtering and pairing, paging, and the
+Evidence preview formatting. Contract readers (:mod:`contract_activity`,
+:mod:`contract_attempt`) map archive members onto these rows, so the
+Activity derivation and previews apply unchanged.
 
-Tolerance rules (mirroring the history and progress readers):
+Tolerance rules:
 
-- a missing ``attempt.json`` reads as ``attempt_missing`` with the header
-  notice ``no attempt.json: in progress or crashed``, never an error;
-- a missing ``agent_output.json`` or zero parsed events reads as
-  ``layout not recognised`` with whatever header data was readable;
-- an unparsable stream line is already a synthetic ``unparsable_line``
-  WARNING row from the collector, so row numbers keep matching the file;
-  anything still unparseable here becomes the same synthetic row;
+- an unparsable stream line becomes a synthetic ``unparsable_line``
+  WARNING row, so row numbers keep matching the file;
 - unknown event names render generically (name plus detail text);
   unknown levels render unstyled (``level_known`` is False);
 - unknown fields are ignored; no function raises on garbage input.
@@ -30,16 +26,6 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
 
-from .gateway import (
-    ATTEMPT_LOG_LAYOUT,
-    ATTEMPT_LOG_TAIL_LAYOUT,
-    validate_log_file,
-)
-from .history import LAYOUT_NOT_RECOGNISED, NOT_APPLICABLE, format_cost, format_duration
-from .usage import BUDGET_COST_KEYS as _SHARED_BUDGET_COST_KEYS
-from .usage import MODEL_COST_KEYS as _SHARED_MODEL_COST_KEYS
-from .usage import read_cost_value as _shared_read_cost_value
-
 #: Rows per page on the Attempt log page.
 LOG_PAGE_SIZE = 200
 
@@ -49,14 +35,24 @@ KNOWN_LEVELS = ("INFO", "WARNING", "ERROR")
 #: Header notice when the attempt summary file is missing.
 NO_ATTEMPT_JSON = "no attempt.json: in progress or crashed"
 
-#: ``token_budget`` cost keys accepted for the header cost, in preference order.
-#: Shared with the attempt summaries (see :mod:`agent_dashboard.usage`).
-BUDGET_COST_KEYS = _SHARED_BUDGET_COST_KEYS
+#: Evidence files an event detail may name: numbered tool call, tool
+#: result and model response files. A detail whose file fails this
+#: allow-list never becomes a link.
+EVIDENCE_FILE_RE = re.compile(
+    r"\d{4,}_(tool_call\.json|tool_result\.json|model_response\.txt)\Z"
+)
 
-#: Per-model cost keys accepted for the header cost, in preference order.
-#: The agent writes camelCase ``costUSD``; snake_case stays accepted for
-#: older or divergent payloads. Shared with the attempt summaries.
-MODEL_COST_KEYS = _SHARED_MODEL_COST_KEYS
+
+def validate_log_file(filename: str) -> str:
+    """Return the file name when it is on the read allow-list, else raise.
+
+    Only numbered Evidence files pass; anything else (``..``, command
+    logs, transcripts) is rejected before any read. Never raises on
+    garbage input beyond the :class:`ValueError`.
+    """
+    if isinstance(filename, str) and filename and EVIDENCE_FILE_RE.fullmatch(filename):
+        return filename
+    raise ValueError(f"invalid log file: {filename!r}")
 
 
 #: Events whose detail may name an Evidence file. Skill events carry their
@@ -125,46 +121,8 @@ class LogEvent:
     evidence: EvidenceRef | None = None
 
 
-@dataclass(frozen=True)
-class AttemptLogResult:
-    """The parsed Attempt log payload: header plus the full ordered stream."""
-
-    ok: bool
-    error: str | None = None
-    issue: int = 0
-    started_at: str = NOT_APPLICABLE
-    issue_title: str | None = None
-    outcome_text: str = "interrupted"
-    active: bool = False
-    attempt_missing: bool = False
-    duration_text: str = NOT_APPLICABLE
-    cost_text: str = NOT_APPLICABLE
-    agent_version: str | None = None
-    pr_number: int | None = None
-    pr_url: str | None = None
-    events: tuple[LogEvent, ...] = ()
-    total_events: int = 0
-    unreadable: int = 0
-    truncated: bool = False
-    file_size: int = 0
-
-
-def _num(raw: Any) -> int | float | None:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return None
-    return raw
-
-
 def _str(raw: Any) -> str | None:
     return raw if isinstance(raw, str) and raw else None
-
-
-def _restore_started(raw: Any) -> str:
-    """Restore ``2026-09-27T16:33:43.385090Z`` from its dash-form directory name."""
-    if not isinstance(raw, str) or "T" not in raw:
-        return NOT_APPLICABLE
-    date, clock = raw.split("T", 1)
-    return f"{date}T{clock.replace('-', ':')}"
 
 
 def _hms(raw: Any) -> str:
@@ -172,70 +130,6 @@ def _hms(raw: Any) -> str:
     if not isinstance(raw, str) or len(raw) < 19:
         return ""
     return raw[11:19]
-
-
-def _read_cost(attempt: dict[str, Any]) -> str:
-    """Header cost: ``token_budget`` total first, else summed model costs.
-
-    Reads through the shared usage reader so the header and the attempt
-    summaries agree on the same record.
-    """
-    if not isinstance(attempt, dict):
-        return NOT_APPLICABLE
-    value = _shared_read_cost_value(attempt)
-    if value is None:
-        return NOT_APPLICABLE
-    return format_cost(value)
-
-
-def _read_header(
-    attempt: Any, started: str, *, attempt_missing: bool = False
-) -> dict[str, Any]:
-    """Tolerant header fields from one ``attempt.json`` record (or its absence)."""
-    base: dict[str, Any] = {
-        "started_at": _restore_started(started),
-        "attempt_missing": attempt_missing,
-    }
-    if not isinstance(attempt, dict):
-        return {
-            **base,
-            "issue_title": None,
-            "outcome_text": "interrupted",
-            "active": False,
-            "duration_text": NOT_APPLICABLE,
-            "cost_text": NOT_APPLICABLE,
-            "agent_version": None,
-            "pr_number": None,
-            "pr_url": None,
-        }
-    outcome = _str(attempt.get("outcome"))
-    if outcome is not None:
-        outcome_text, active = outcome, False
-    else:
-        outcome_text, active = "active", True
-    duration = _num(attempt.get("duration_seconds"))
-    pr = attempt.get("pull_request")
-    pr_number: int | None = None
-    pr_url: str | None = None
-    if isinstance(pr, dict):
-        number = pr.get("number")
-        if isinstance(number, int) and not isinstance(number, bool):
-            pr_number = number
-        pr_url = _str(pr.get("url"))
-    return {
-        **base,
-        "issue_title": _str(attempt.get("issue_title")),
-        "outcome_text": outcome_text,
-        "active": active,
-        "started_at": _str(attempt.get("started_at")) or _restore_started(started),
-        "duration_text": (
-            format_duration(duration) if duration is not None else NOT_APPLICABLE
-        ),
-        "cost_text": _read_cost(attempt),
-        "agent_version": _str(attempt.get("agent_version")),
-        "pr_number": pr_number,
-        "pr_url": pr_url,
-    }
 
 
 def _read_event(entry: Any, seq: int) -> LogEvent:
@@ -284,242 +178,6 @@ def read_log_event(entry: Any, seq: int) -> LogEvent:
     like an Attempt log line; never raises (see :func:`_read_event`).
     """
     return _read_event(entry, seq)
-
-
-def _counts(payload: dict[str, Any], events: tuple[LogEvent, ...]) -> dict[str, Any]:
-    """Validated stream counters, falling back to what was actually parsed."""
-
-    def _count(raw: Any, fallback: int) -> int:
-        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-            return fallback
-        return raw
-
-    total = _count(payload.get("total_events"), len(events))
-    return {
-        "total_events": total,
-        "unreadable": _count(payload.get("unreadable"), 0),
-        "truncated": payload.get("truncated") is True,
-        "file_size": _count(payload.get("file_size"), 0),
-    }
-
-
-def _assemble_attempt_log(
-    payload: dict[str, Any], *, issue: int, started: str
-) -> AttemptLogResult:
-    """Assemble a header plus ordered rows from an attempt-log-layout payload.
-
-    Shared by the running-instance exec reader and the stopped-instance
-    tree-copy reader: both build the same layout, so the tolerance rules
-    apply identically to either source.
-    """
-    if (
-        not isinstance(payload, dict)
-        or payload.get("layout") != ATTEMPT_LOG_LAYOUT
-        or not isinstance(payload.get("events"), list)
-    ):
-        raw_attempt = payload.get("attempt") if isinstance(payload, dict) else None
-        header = _read_header(
-            raw_attempt, started, attempt_missing=raw_attempt is None
-        )
-        return AttemptLogResult(
-            ok=False,
-            error=LAYOUT_NOT_RECOGNISED,
-            issue=issue,
-            **header,  # type: ignore[arg-type]
-        )
-    raw_attempt = payload.get("attempt")
-    header = _read_header(
-        raw_attempt, started, attempt_missing=raw_attempt is None
-    )
-    events = tuple(
-        _read_event(entry, seq) for seq, entry in enumerate(payload["events"], start=1)
-    )
-    if not events:
-        return AttemptLogResult(
-            ok=False,
-            error=LAYOUT_NOT_RECOGNISED,
-            issue=issue,
-            **header,  # type: ignore[arg-type]
-            **_counts(payload, events),  # type: ignore[arg-type]
-        )
-    return AttemptLogResult(
-        ok=True,
-        issue=issue,
-        **header,  # type: ignore[arg-type]
-        events=events,
-        **_counts(payload, events),  # type: ignore[arg-type]
-    )
-
-
-def read_attempt_log(
-    stdout: bytes, returncode: int, *, issue: int, started: str
-) -> AttemptLogResult:
-    """Parse one Attempt log exec's stdout into a header plus ordered rows.
-
-    ``issue``/``started`` (the validated URL reference) stay the result's
-    identity; the payload carries the data. ``returncode`` is accepted for
-    signature parity with the other Attempt log readers but does not decide
-    the outcome: a payload with the expected layout is trusted, anything
-    else is ``layout not recognised``. A payload with the expected layout
-    but zero parsed events is ``layout not recognised`` as well, keeping
-    whatever header data was readable. A missing ``attempt`` record reads
-    as ``attempt_missing`` with the in-progress-or-crashed notice.
-    """
-    del returncode
-    try:
-        payload = json.loads(stdout.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return AttemptLogResult(
-            ok=False,
-            error=LAYOUT_NOT_RECOGNISED,
-            issue=issue,
-            started_at=_restore_started(started),
-            attempt_missing=True,
-        )
-    return _assemble_attempt_log(payload, issue=issue, started=started)
-
-
-def read_stopped_attempt_log(
-    data: bytes, *, issue: int, started: str
-) -> tuple[AttemptLogResult, tuple[str, ...]]:
-    """Parse one stopped-instance run-directory copy into a log plus file names.
-
-    Returns the parsed header plus ordered rows (with the same tolerance
-    rules as the running-instance exec reader) and every regular file's
-    base name in the run, used for the command-log links. A non-tar stream
-    reads as ``layout not recognised``, never an error.
-    """
-    from .stopped import parse_run_tree
-
-    try:
-        payload, names = parse_run_tree(data, issue=issue, started=started)
-    except (ValueError, TypeError, AttributeError):
-        return (
-            AttemptLogResult(
-                ok=False,
-                error=LAYOUT_NOT_RECOGNISED,
-                issue=issue,
-                started_at=_restore_started(started),
-                attempt_missing=True,
-            ),
-            (),
-        )
-    return _assemble_attempt_log(payload, issue=issue, started=started), tuple(names)
-
-
-def _assemble_attempt_tail_log(
-    payload: dict[str, Any], *, issue: int, started: str
-) -> AttemptLogResult:
-    """Assemble a header plus newest rows from a tail-layout payload.
-
-    Shared by the running-instance tail exec reader and the stopped-instance
-    tail tree-copy reader. ``total_events`` is the full stream's non-blank
-    line count, so rows keep the file's line numbers (``seq``): a truncated
-    tail starts at ``total - len(events) + 1``, a whole-file tail starts at
-    1. Tolerance mirrors the head reader: a missing layout or zero rows is
-    ``layout not recognised`` with whatever header was readable.
-    """
-    if (
-        not isinstance(payload, dict)
-        or payload.get("layout") != ATTEMPT_LOG_TAIL_LAYOUT
-        or not isinstance(payload.get("events"), list)
-    ):
-        raw_attempt = payload.get("attempt") if isinstance(payload, dict) else None
-        header = _read_header(
-            raw_attempt, started, attempt_missing=raw_attempt is None
-        )
-        return AttemptLogResult(
-            ok=False,
-            error=LAYOUT_NOT_RECOGNISED,
-            issue=issue,
-            **header,  # type: ignore[arg-type]
-        )
-    raw_attempt = payload.get("attempt")
-    header = _read_header(
-        raw_attempt, started, attempt_missing=raw_attempt is None
-    )
-    raw_events = payload["events"]
-    counts = _counts(payload, ())
-    total = counts["total_events"]
-    if not raw_events:
-        return AttemptLogResult(
-            ok=False,
-            error=LAYOUT_NOT_RECOGNISED,
-            issue=issue,
-            **header,  # type: ignore[arg-type]
-            **counts,  # type: ignore[arg-type]
-        )
-    if counts["truncated"] and total >= len(raw_events):
-        start = total - len(raw_events) + 1
-    else:
-        start = 1
-        if total < len(raw_events):
-            counts = {**counts, "total_events": len(raw_events)}
-    events = tuple(
-        _read_event(entry, seq)
-        for seq, entry in zip(range(start, start + len(raw_events)), raw_events)
-    )
-    return AttemptLogResult(
-        ok=True,
-        issue=issue,
-        **header,  # type: ignore[arg-type]
-        events=events,
-        **counts,  # type: ignore[arg-type]
-    )
-
-
-def read_attempt_tail_log(
-    stdout: bytes, returncode: int, *, issue: int, started: str
-) -> AttemptLogResult:
-    """Parse one Attempt log tail exec's stdout into a header plus newest rows.
-
-    ``issue``/``started`` stay the result's identity; ``returncode`` is
-    accepted for signature parity but does not decide the outcome. Rows keep
-    the file's line numbers (``seq``), so the Activity widget can link into
-    the Attempt log page. A tail-layout payload with zero rows is ``layout
-    not recognised``, like the head reader.
-    """
-    del returncode
-    try:
-        payload = json.loads(stdout.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return AttemptLogResult(
-            ok=False,
-            error=LAYOUT_NOT_RECOGNISED,
-            issue=issue,
-            started_at=_restore_started(started),
-            attempt_missing=True,
-        )
-    return _assemble_attempt_tail_log(payload, issue=issue, started=started)
-
-
-def read_stopped_attempt_tail_log(
-    data: bytes, *, issue: int, started: str
-) -> tuple[AttemptLogResult, tuple[str, ...]]:
-    """Parse one stopped-instance run-directory copy into a tail plus names.
-
-    Returns the parsed header plus newest rows (same tolerance as the
-    running-instance tail exec reader) and every regular file's base name.
-    A non-tar stream reads as ``layout not recognised``, never an error.
-    """
-    from .stopped import parse_run_tree_tail
-
-    try:
-        payload, names = parse_run_tree_tail(data, issue=issue, started=started)
-    except (ValueError, TypeError, AttributeError):
-        return (
-            AttemptLogResult(
-                ok=False,
-                error=LAYOUT_NOT_RECOGNISED,
-                issue=issue,
-                started_at=_restore_started(started),
-                attempt_missing=True,
-            ),
-            (),
-        )
-    return _assemble_attempt_tail_log(
-        payload, issue=issue, started=started
-    ), tuple(names)
 
 
 def _text(value: Any) -> str:

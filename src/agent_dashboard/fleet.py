@@ -27,7 +27,6 @@ from .contract_status import (
     read_contract_snapshot,
     stale_suffix,
 )
-from .drawer import DrawerDetail
 from .gateway import CONTRACT_PATH, ManagedInstance
 from .presentation import (
     LIVE,
@@ -45,7 +44,6 @@ from .presentation import (
     format_age,
     reach_for_snapshot,
 )
-from .snapshot import SnapshotDetail
 
 
 @dataclass(frozen=True)
@@ -68,18 +66,6 @@ class FleetRow:
     age_text: str | None
     has_snapshot: bool
     rank: int = 6
-    detail: SnapshotDetail | None = None
-    drawer: DrawerDetail | None = None
-    live_url: str | None = None
-    live_issue: int | None = None
-    # Raw control section for the Control console availability: the value
-    # plus whether the snapshot key was absent (missing vs null matters).
-    control_raw: Any = None
-    control_raw_missing: bool = False
-    control_age_text: str | None = None
-    # Command-state chips for the Intake cell, from the latest good
-    # snapshot's ``control`` section only (spec 8.1).
-    control_chips: tuple[str, ...] = ()
     # Contract-path view model: the Fleet view's Reach, Status headline,
     # Attention rank and backend for a contract instance. Noted rows (never
     # polled) leave these as the defaults and render from the note instead.
@@ -103,14 +89,12 @@ class FleetRow:
         return attention_rank_title(self.rank, reason=self.rank_reason)
 
     @property
-    def gauge(self) -> SnapshotDetail | AttemptGauge | None:
+    def gauge(self) -> AttemptGauge | None:
         """The budget bar and figure cells for the row.
 
         The contract current attempt's gauge (none without a current
         attempt); noted rows carry no gauge.
         """
-        if self.path != CONTRACT_PATH:
-            return self.detail
         current = self.contract.current if self.contract is not None else None
         return current.gauge if current is not None else None
 
@@ -390,12 +374,6 @@ class FleetState:
             age_text=age_text,
             has_snapshot=has_snapshot,
             rank=rank,
-            detail=None,
-            live_url=None,
-            live_issue=None,
-            control_raw=None,
-            control_raw_missing=True,
-            control_chips=(),
             path=entry.path,
             backend=backend,
             contract=detail,
