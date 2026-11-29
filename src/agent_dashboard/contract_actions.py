@@ -24,9 +24,10 @@ source event or transcript timestamp.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Sequence
+from typing import Any
 
 from .activity import parse_ts
 from .attempt_log import LogEvent, pair_tool_calls

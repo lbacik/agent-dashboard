@@ -693,11 +693,13 @@ def test_attempt_page_shows_header_events_and_manifest():
     assert "claim_opened" in body
     assert 'name="level"' in body and 'name="event"' in body
     assert 'name="q"' in body
-    assert "page 1/1, 3 events" in body
-    # The pinned argv ran once per operation.
+    assert "page 1/1, 3 rows, 3 events" in body
+    # The pinned argv ran once per operation (the fallback transcript read
+    # follows the events read when no event names an Evidence file).
     assert gateway.contract_show_calls == [("abc123", "agent", "#41/1")]
     assert gateway.contract_export_calls == [
-        ("abc123", "agent", "#41/1", "events.jsonl")
+        ("abc123", "agent", "#41/1", "events.jsonl"),
+        ("abc123", "agent", "#41/1", "transcript.jsonl"),
     ]
     assert gateway.contract_argvs == [
         [
@@ -727,6 +729,21 @@ def test_attempt_page_shows_header_events_and_manifest():
             "#41/1",
             "--path",
             "events.jsonl",
+        ],
+        [
+            "docker",
+            "exec",
+            "--user",
+            "agent",
+            "abc123",
+            AGENTCTL_PATH,
+            "--contract",
+            "1",
+            "attempts",
+            "export",
+            "#41/1",
+            "--path",
+            "transcript.jsonl",
         ],
     ]
 

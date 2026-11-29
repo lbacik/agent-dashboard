@@ -44,6 +44,7 @@
   {% endif %}
 </div>
 
+{% if time_unknown %}<p class="hint">Last call time is unknown: no dated complete call was observed.</p>{% endif %}
 {% if a.last_call and a.last_result %}
 <div class="activity-last">
   <div class="activity-last-head">

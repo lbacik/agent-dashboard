@@ -28,32 +28,20 @@
 {% if show.still_changing %}
 <p class="hint">still changing: this Attempt is not sealed yet.</p>
 {% endif %}
-<h3>Archive manifest</h3>
-<table class="fleet history">
-  <thead>
-    <tr><th>Kind</th><th>Path</th><th>Size</th><th>Media type</th><th>Preview</th><th>Download</th></tr>
-  </thead>
-  <tbody>
-    {% for entry in manifest %}
-    {% set preview_url, download_url = artifact_urls(name, attempt_id, entry.path) %}
-    <tr>
-      <td>{{ entry.kind }}</td>
-      <td>{{ entry.path }}</td>
-      <td>{{ entry.size_text }}</td>
-      <td>{{ entry.media_type }}</td>
-      <td><a href="{{ preview_url }}" hx-get="{{ preview_url }}" hx-target="#artifact-preview" hx-swap="innerHTML">Preview</a></td>
-      <td><a href="{{ download_url }}">download</a></td>
-    </tr>
+{% if manifest_warnings %}
+<div class="banner" role="note">
+  <p>Some archive metadata was quarantined and renders separately:</p>
+  <ul>
+    {% for warning in manifest_warnings %}
+    <li>{{ warning }}</li>
     {% endfor %}
-  </tbody>
-</table>
-<div id="artifact-preview">
-  <p class="hint">Choose Preview on a manifest row to inspect an artifact inline, rendered by its media type and verified against its manifest sha256.</p>
+  </ul>
 </div>
+{% endif %}
 {% if events_error %}
 <div class="banner" role="alert">{{ events_error }}</div>
-{% else %}
-<h3>Contract events</h3>
+{% endif %}
+<h3>Attempt timeline</h3>
 {% if unreadable %}
 <p class="hint">{{ unreadable }} event line(s) could not be read.</p>
 {% endif %}
@@ -79,30 +67,118 @@
   <a href="{{ reset_url }}">Reset</a>
 </form>
 {% if has_filters %}
-<p class="hint">Showing {{ filtered_total }} of {{ total_events }} events matching the current filters.</p>
+<p class="hint">Showing {{ filtered_total }} of {{ total_rows }} rows matching the current filters.</p>
 {% endif %}
-<div class="paging"><span>page {{ page_num }}/{{ pages }}, {{ filtered_total }} events</span>{% if prev_url %} <a href="{{ prev_url }}">&larr; prev</a>{% endif %}{% if next_url %} <a href="{{ next_url }}">next &rarr;</a>{% endif %}</div>
-{% if page_events %}
+<div class="paging"><span>page {{ page_num }}/{{ pages }}, {{ filtered_total }} rows, {{ total_events }} events</span>{% if prev_url %} <a href="{{ prev_url }}">&larr; prev</a>{% endif %}{% if next_url %} <a href="{{ next_url }}">next &rarr;</a>{% endif %}</div>
+{% if page_rows %}
 <table class="fleet history">
   <thead>
-    <tr><th>#</th><th>Time</th><th>Level</th><th>Event</th><th>Detail</th></tr>
+    <tr><th>#</th><th>Time</th><th>Kind</th><th>Detail</th></tr>
   </thead>
   <tbody>
-    {% for ev in page_events %}
+    {% for row in page_rows %}
+    {% if row.kind == "event" %}
+    {% set ev = row.event %}
     <tr>
       <td>{{ ev.seq }}</td>
       <td>{{ ev.time_text }}</td>
-      <td>{% if ev.level_known %}<span class="ev-level lvl-{{ ev.level|upper }}">{{ ev.level }}</span>{% else %}<span class="ev-level">{{ ev.level }}</span>{% endif %}</td>
       <td>{{ ev.event }}{% if ev.is_native %} <span class="native-tag">native</span>{% endif %}</td>
       <td>{{ ev.detail }}</td>
     </tr>
+    {% else %}
+    {% set action = row.action %}
+    <tr>
+      <td>{{ action.key }}</td>
+      <td>{{ action.timestamp_text }}</td>
+      <td>{{ action.kind_text }}{% if action.heuristic %} <span class="ev-pair-note">paired by order</span>{% endif %}</td>
+      <td>
+        {% if action.tool_text %}<span class="ev-tool">{{ action.tool_text }}</span> {% endif %}
+        {% if action.conversation_text %}<span class="ev-thread">[{{ action.conversation_text }}]</span> {% endif %}
+        {% if action.origin_text %}<span class="stale-tag">{{ action.origin_text }}</span>{% endif %}
+        {% if action.call %}
+        {% if action.call.source == "transcript" %}
+        {% set call_preview, call_download = transcript_urls(name, attempt_id, action.call.path) %}
+        {% else %}
+        {% set call_preview, call_download = artifact_urls(name, attempt_id, action.call.path) %}
+        {% endif %}
+        <a class="ev-open" data-slot="slot-{{ action.key }}-call" data-label="open call" href="{{ call_preview }}" onclick="return toggleEvidence(this);">open call</a>
+        {% endif %}
+        {% if action.result %}
+        {% if action.result.source == "transcript" %}
+        {% set result_preview, result_download = transcript_urls(name, attempt_id, action.result.path) %}
+        {% else %}
+        {% set result_preview, result_download = artifact_urls(name, attempt_id, action.result.path) %}
+        {% endif %}
+        <a class="ev-open" data-slot="slot-{{ action.key }}-result" data-label="open result" href="{{ result_preview }}" onclick="return toggleEvidence(this);">open result</a>
+        {% endif %}
+        {% if action.output %}
+        {% if action.output.source == "transcript" %}
+        {% set output_preview, output_download = transcript_urls(name, attempt_id, action.output.path) %}
+        {% else %}
+        {% set output_preview, output_download = artifact_urls(name, attempt_id, action.output.path) %}
+        {% endif %}
+        <a class="ev-open" data-slot="slot-{{ action.key }}-output" data-label="open" href="{{ output_preview }}" onclick="return toggleEvidence(this);">open</a>
+        {% endif %}
+      </td>
+    </tr>
+    <tr class="evidence-slot-row"><td colspan="4">
+      {% if action.call %}<div class="evidence-slot" id="slot-{{ action.key }}-call"></div>{% endif %}
+      {% if action.result %}<div class="evidence-slot" id="slot-{{ action.key }}-result"></div>{% endif %}
+      {% if action.output %}<div class="evidence-slot" id="slot-{{ action.key }}-output"></div>{% endif %}
+    </td></tr>
+    {% endif %}
     {% endfor %}
   </tbody>
 </table>
 {% else %}
-<p class="empty">No events match the current filters. <a href="{{ reset_url }}">Reset</a> to show the full stream.</p>
+<p class="empty">No rows match the current filters. <a href="{{ reset_url }}">Reset</a> to show the full timeline.</p>
 {% endif %}
-<div class="paging"><span>page {{ page_num }}/{{ pages }}, {{ filtered_total }} events</span>{% if prev_url %} <a href="{{ prev_url }}">&larr; prev</a>{% endif %}{% if next_url %} <a href="{{ next_url }}">next &rarr;</a>{% endif %}</div>
-{% endif %}
+<div class="paging"><span>page {{ page_num }}/{{ pages }}, {{ filtered_total }} rows, {{ total_events }} events</span>{% if prev_url %} <a href="{{ prev_url }}">&larr; prev</a>{% endif %}{% if next_url %} <a href="{{ next_url }}">next &rarr;</a>{% endif %}</div>
+<script>
+function toggleEvidence(link) {
+  var slot = document.getElementById(link.getAttribute("data-slot"));
+  if (!slot) { return true; }
+  if (slot.getAttribute("data-open") === "1") {
+    slot.innerHTML = "";
+    slot.removeAttribute("data-open");
+    link.textContent = link.getAttribute("data-label");
+  } else {
+    slot.setAttribute("data-open", "1");
+    link.textContent = "close";
+    if (window.htmx) {
+      window.htmx.ajax("GET", link.getAttribute("href"), {target: "#" + slot.getAttribute("id"), swap: "innerHTML"});
+    } else {
+      fetch(link.getAttribute("href")).then(function (resp) { return resp.text(); }).then(function (html) { slot.innerHTML = html; });
+    }
+  }
+  return false;
+}
+</script>
+<h3>Archive manifest</h3>
+<p class="hint">Every artifact preview is verified against its manifest sha256. <a href="{{ manifest_download_url }}">Download the complete manifest</a>.</p>
+<details>
+  <summary>Files no action refers to ({{ unreferenced | length }} of {{ manifest | length }})</summary>
+  <table class="fleet history">
+    <thead>
+      <tr><th>Kind</th><th>Path</th><th>Size</th><th>Media type</th><th>Preview</th><th>Download</th></tr>
+    </thead>
+    <tbody>
+      {% for entry in unreferenced %}
+      {% set preview_url, download_url = artifact_urls(name, attempt_id, entry.path) %}
+      <tr>
+        <td>{{ entry.kind }}</td>
+        <td>{{ entry.path }}</td>
+        <td>{{ entry.size_text }}</td>
+        <td>{{ entry.media_type }}</td>
+        <td><a href="{{ preview_url }}" hx-get="{{ preview_url }}" hx-target="#artifact-preview" hx-swap="innerHTML">Preview</a></td>
+        <td><a href="{{ download_url }}">download</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</details>
+<div id="artifact-preview">
+  <p class="hint">Choose Preview on a manifest row to inspect an artifact inline, rendered by its media type and verified against its manifest sha256.</p>
+</div>
 {% endif %}
 {% endblock %}
