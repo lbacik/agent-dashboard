@@ -1144,6 +1144,39 @@ def test_manifest_activity_never_runs_on_results_or_ambiguous_ids():
     assert activity.current == ()
 
 
+def test_manifest_activity_never_runs_on_a_duplicated_call_id():
+    """A duplicated call_id built by build_id_actions never reads as running."""
+    from agent_dashboard.contract_actions import build_id_actions
+    from agent_dashboard.contract_activity import find_manifest_activity
+    from agent_dashboard.contract_attempt import ContractManifestEntry
+
+    def entry(kind: str, path: str, index: int, at: str) -> ContractManifestEntry:
+        return ContractManifestEntry(
+            kind=kind,
+            path=path,
+            size=10,
+            media_type="application/json",
+            sha256="ab" * 32,
+            size_text="10 B",
+            at=at,
+            call_id="c1",
+            tool="Bash",
+            index=index,
+        )
+
+    actions, _ = build_id_actions(
+        (
+            entry("tool_call", "a.json", 0, "2026-11-21T09:00:01Z"),
+            entry("tool_call", "b.json", 1, "2026-11-21T09:00:05Z"),
+        )
+    )
+    assert len(actions) == 2
+    assert all(action.call is not None and action.result is None for action in actions)
+    activity = find_manifest_activity(actions)
+    assert activity.state == "model"
+    assert activity.current == ()
+
+
 def test_manifest_activity_marks_time_unknown_without_a_dated_pair():
     from agent_dashboard.contract_activity import find_manifest_activity
 

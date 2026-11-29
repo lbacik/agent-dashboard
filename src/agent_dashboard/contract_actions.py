@@ -284,6 +284,7 @@ def _member_from_row(
         role=role,
         tool=evidence.tool or "",
         thread=evidence.thread,
+        conversation=evidence.thread or "",
         timestamp_text=row.timestamp_text,
         source=source,
         entry=entry,

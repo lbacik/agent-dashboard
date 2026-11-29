@@ -316,6 +316,43 @@ def _action_order(action: TimelineAction) -> tuple[int, Any, int]:
     return (1, stamp, action.order)
 
 
+def _lone_call_is_ambiguous(actions: Sequence[TimelineAction], member: Any) -> bool:
+    """Whether a lone call's ID is shared, so it must never read as running.
+
+    An unambiguous unmatched call may show as awaiting its result, but a
+    duplicated ``call_id`` (more than one call entry, or a result entry that
+    never paired) is never a running call. Members without a manifest entry
+    or ID carry no pairing signal and read as unambiguous. Never raises.
+    """
+    try:
+        entry = member.entry
+        call_id = entry.call_id if entry is not None else ""
+    except Exception:
+        return False
+    if not isinstance(call_id, str) or not call_id:
+        return False
+    calls = 0
+    results = 0
+    try:
+        for action in actions:
+            if not isinstance(action, TimelineAction):
+                continue
+            for role_member in (action.call, action.result):
+                try:
+                    other = role_member.entry if role_member is not None else None
+                    other_id = other.call_id if other is not None else ""
+                except Exception:
+                    continue
+                if other_id == call_id:
+                    if role_member is action.call:
+                        calls += 1
+                    else:
+                        results += 1
+    except Exception:
+        return False
+    return not (calls == 1 and results == 0)
+
+
 def find_manifest_activity(actions: Sequence[TimelineAction]) -> Activity:
     """Derive the widget state from 1.2 manifest actions, exactly paired.
 
@@ -346,7 +383,11 @@ def find_manifest_activity(actions: Sequence[TimelineAction]) -> Activity:
         seq += 1
         return _manifest_event(seq, event, member, timestamp_text)
 
-    if latest.call is not None and latest.result is None:
+    if (
+        latest.call is not None
+        and latest.result is None
+        and not _lone_call_is_ambiguous(ordered, latest.call)
+    ):
         current = (_row("tool_call", latest.call, latest.call.timestamp_text),)
         since: LogEvent | None = current[0]
         state = "tool"

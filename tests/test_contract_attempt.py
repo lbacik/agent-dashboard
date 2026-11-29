@@ -1440,7 +1440,7 @@ def test_artifact_preview_verifies_and_caps_at_256kib():
     assert "Verified against the archive manifest sha256." in preview.text
     capped = client.get(_fragment_url("#43/1", "artifacts/0002_tool_result.json"))
     assert capped.status_code == 200
-    assert "truncated at 256 KB" in capped.text
+    assert "truncated at 256 KiB" in capped.text
     assert f"{len(big)} B total" in capped.text
 
 
@@ -1567,10 +1567,12 @@ def test_fallback_timeline_keeps_the_heuristic_note():
     body = client.get("/instances/web-1/attempt/%2341%2F1").text
     assert "paired by order" in body
     assert "open call" in body and "open result" in body
+    assert '<span class="ev-thread">[main]</span>' in body
 
 
-def test_transcript_fallback_verifies_the_source_first():
-    transcript = (
+def _transcript_bytes(result_text: str) -> bytes:
+    """One transcript: an empty request, a tool call, then its tool result."""
+    return (
         json.dumps(
             {"kind": "request", "conversation": "step/process/1",
              "at": "2026-11-06T08:01:02Z", "new_messages": []}
@@ -1603,7 +1605,7 @@ def test_transcript_fallback_verifies_the_source_first():
                 "new_messages": [
                     {
                         "type": "tool",
-                        "content": "edited 'x.py'",
+                        "content": result_text,
                         "tool_call_id": "t1",
                     }
                 ],
@@ -1611,6 +1613,10 @@ def test_transcript_fallback_verifies_the_source_first():
         ).encode()
         + b"\n"
     )
+
+
+def _transcript_page_client(transcript: bytes):
+    """Page client for a 1.0 archive carrying the given transcript member."""
     step_lines = (
         json.dumps(_claim(1)).encode()
         + b"\n"
@@ -1655,6 +1661,11 @@ def test_transcript_fallback_verifies_the_source_first():
         "transcript.jsonl",
         ControlExec(stdout=transcript_stream, stderr=b"", returncode=0),
     )
+    return client
+
+
+def test_transcript_fallback_verifies_the_source_first():
+    client = _transcript_page_client(_transcript_bytes("edited 'x.py'"))
     body = client.get("/instances/web-1/attempt/%2341%2F1").text
     assert "paired by order" in body
     fragment = client.get(
@@ -1663,6 +1674,18 @@ def test_transcript_fallback_verifies_the_source_first():
     assert fragment.status_code == 200
     assert "has no independent sha256" in fragment.text
     assert "x.py" in fragment.text
+
+
+def test_transcript_fragment_is_bounded_at_256kib():
+    big = "y" * (ARTIFACT_PREVIEW_CAP + 100)
+    client = _transcript_page_client(_transcript_bytes(big))
+    fragment = client.get(
+        "/instances/web-1/attempt/%2341%2F1/transcript?file=0003_tool_result.json"
+    )
+    assert fragment.status_code == 200
+    assert "has no independent sha256" in fragment.text
+    assert "truncated at 256 KiB" in fragment.text
+    assert f"{len(big.encode())} B total" in fragment.text
 
 
 # --- malformed metadata: quarantine versus rejection -----------------------
@@ -1716,3 +1739,14 @@ def test_core_manifest_failure_rejects_the_manifest():
     )
     body = client.get("/instances/web-1/attempt/%2343%2F1").text
     assert "Attempt manifest not recognised" in body
+
+
+# --- dependency: the contract library stays on the 1.2 pin -------------------
+
+
+def test_contract_library_pin_is_v1_2_0():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    assert "agent-operator-contract.git@v1.2.0" in (root / "pyproject.toml").read_text()
+    assert "?rev=v1.2.0" in (root / "uv.lock").read_text()

@@ -638,7 +638,7 @@ def test_preview_truncation_marker_and_true_size():
     tar = _export_tar([entries[1]], {"big.txt": data})
     client, _ = _replay_client(entries, [_export_fixture("big.txt", tar)])
     body = client.get(_preview_url("big.txt")).text
-    assert "truncated at 256 KB" in body
+    assert "truncated at 256 KiB" in body
     assert f"{len(data)} B total" in body
 
 
