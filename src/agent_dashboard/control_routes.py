@@ -22,13 +22,6 @@ from fastapi import Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
-from .agentctl_reply import (
-    ControlReply,
-    parse_command_reply,
-    parse_control_reply,
-    reply_for_exception,
-    supports_expect_repo,
-)
 from .contract_reply import (
     AMBIGUOUS as CONTRACT_AMBIGUOUS,
 )
@@ -64,19 +57,12 @@ from .control import (
     ACTION_LABELS,
     CONTRACT_CAPABILITY_FOR_ACTION,
     GONE_BODY,
-    MISSING,
-    TERMINAL_TITLES,
-    TERMINAL_TONES,
     VIEWER_REASON,
     ControlMode,
     FollowResult,
-    command_timeline,
     contract_availability,
-    control_availability,
     control_slug,
-    follow_command,
     request_control_mode,
-    timeline_summary,
 )
 from .control_audit import (
     append_entry,
@@ -88,20 +74,16 @@ from .control_audit import (
 )
 from .gateway import (
     CONTRACT_CONTROL_ACTIONS,
-    CONTROL_ACTIONS,
+    CONTRACT_PATH,
     ControlBusyError,
     ControlTimeoutError,
     DockerNotAvailableError,
     argv_contract_exec,
     argv_contract_mutation,
-    argv_control,
     validate_container_id,
     validate_contract_n,
-    validate_control_action,
     validate_control_issue,
-    validate_control_n,
     validate_expect_repo,
-    validate_request_id,
 )
 
 #: Fragment text when the Origin check refuses a POST control route.
@@ -130,19 +112,17 @@ BUSY_MESSAGE = (
 #: Note appended to a card whose outcome audit entry could not be written.
 OUTCOME_WRITE_NOTE = "The Control audit outcome entry could not be written."
 
-#: Outcome unknown card body (spec 8.4).
-UNKNOWN_BODY = "No reply from the agent. The command may or may not have been applied."
-
 #: Usage-error Not sent card body and audit error (spec 8.4).
 USAGE_ERROR_BODY = (
     "The agent's agentctl did not accept the dashboard's arguments; "
     "nothing was sent. This is a dashboard bug or a version mismatch."
 )
 
-#: Not recorded card body (spec 8.4): the command was never committed.
-NOT_RECORDED_BODY = (
-    "Not recorded: the command was not applied. "
-    "Retry with the same request ID to send it."
+#: 404 fragment when Control is requested for a row without the contract
+#: label (ADR 0018): the unsupported row has no Control actions, including
+#: through direct URLs.
+UNSUPPORTED_CONTROL_MESSAGE = (
+    "Unsupported instance: no contract label, so it has no Control actions."
 )
 
 
@@ -216,74 +196,6 @@ def track_url_for(
     if sequence is not None:
         params["sequence"] = str(sequence)
     return f"/instances/{quote(name, safe='')}/control/track?{urlencode(params)}"
-
-
-def _validate_track(query: dict[str, str]) -> tuple[dict | None, str | None]:
-    """Validate the ``track`` query parameters (the card's values).
-
-    Returns ``(values, None)`` with the parsed action, parameter, container
-    ID, repository, request ID and sequence (none when the accepted reply
-    named none), or ``(None, message)`` with the first failure. A failure
-    answers 422 and never reaches the snapshot.
-    """
-    action_raw = query.get("action", "")
-    try:
-        action = validate_control_action(action_raw)
-    except ValueError:
-        return None, (
-            f"Invalid action: {action_raw!r} "
-            "(expected one of stop, stop_after, resume, handoff, next_issue)."
-        )
-    n_value: int | None = None
-    issue_value: int | None = None
-    if action == "stop_after":
-        try:
-            n_value = validate_control_n(query.get("n", ""))
-        except ValueError:
-            return None, (
-                f"Invalid attempts before stopping: {query.get('n', '')!r} "
-                "(expected 1–99)."
-            )
-    elif action == "next_issue":
-        try:
-            issue_value = validate_control_issue(query.get("issue", ""))
-        except ValueError:
-            return None, (
-                f"Invalid issue number: {query.get('issue', '')!r} "
-                "(expected 1–2147483647)."
-            )
-    try:
-        container_id = validate_container_id(query.get("container_id", ""))
-    except ValueError:
-        return None, f"Invalid container ID: {query.get('container_id', '')!r}."
-    try:
-        request_id = validate_request_id(query.get("request_id", ""))
-    except ValueError:
-        return None, (
-            f"Invalid request ID: {query.get('request_id', '')!r} "
-            "(expected dash- plus 16 hex characters)."
-        )
-    raw_sequence = query.get("sequence", "")
-    sequence: int | None = None
-    if raw_sequence not in ("", None):
-        try:
-            sequence = int(str(raw_sequence))
-        except (TypeError, ValueError):
-            return None, f"Invalid sequence: {raw_sequence!r} (expected an integer)."
-        if sequence < 0:
-            return None, f"Invalid sequence: {raw_sequence!r} (expected an integer)."
-    return (
-        {
-            "action": action,
-            "n_value": n_value,
-            "issue_value": issue_value,
-            "container_id": container_id,
-            "repository": query.get("repository", ""),
-            "request_id": request_id,
-            "sequence": sequence,
-        },
-        None,
-    )
 
 
 def follow_card(
