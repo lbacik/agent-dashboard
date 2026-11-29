@@ -119,7 +119,7 @@ repository it is bound to, and a newly generated request ID; Confirm sends
 it. A double submit reuses the same request ID, so the agent treats it as an
 identical retry. After the send, a feedback card reports the outcome
 (accepted, completed, rejected, outcome unknown, …) and, for an accepted
-command, follows it through telemetry until it reaches a terminal state.
+command, follows it through the Status Snapshot poll until it reaches a terminal state.
 A read-only helper, `agentctl command <id>` behind each card's "Check
 status" button, re-reads an outcome without sending anything.
 
@@ -422,7 +422,7 @@ host. It has two supported uses
 
 - **Read-only view without sign-in** (`docker-compose.yml` alone, the
   [ADR 0002](docs/adr/0002-docker-test-deployment-exception.md) exception):
-  anyone who can reach the port can list instances and fetch telemetry, so
+  anyone who can reach the port can list instances and read snapshots, so
   publish it only on a trusted, isolated network, prefer the host's LAN IP
   over `0.0.0.0`, and consider restricting the port with the host firewall.
   The process binds `0.0.0.0` inside the container, so Control actions are

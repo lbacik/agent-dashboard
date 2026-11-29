@@ -103,25 +103,24 @@ with the reason in a tooltip; `unavailable` cells read "unknown — not
 recorded" and never zero, and without `by_origin` the module says the
 backend reports no per-origin spend while Tokens by category stays.
 
-## One view for both paths
+## One view, one source
 
-A legacy instance and a contract instance render the same views: the
+Every instance renders the same views from the contract data: the
 rail item with its budget bar, the fleet matrix row with its Budget, Main
 context, Turns and Cache hit rate cells, the cockpit's six numbered
 modules in their columns (04 with the same Main context block and Spend
 by origin table), and the Activity widget's Now / Last call panes
-(ADR 0017, ADR 0018). Only the data source differs: the legacy path, which reports
-no Usable Threshold, Handoff Threshold or per-origin spend, renders those
-elements as `unknown` / `not applicable` with the same fallback lines.
-Adding, removing or renaming a view element means changing it on both
-paths, and `tests/test_contract_parity.py` changes with it.
+(ADR 0017, rendering now from the contract path only per ADR 0018).
+Figures the snapshot does not report render as `unknown` /
+`not applicable` with the same fallback lines. Direct contract-view tests
+pin the views; adding, removing or renaming a view element means updating
+them.
 
-On the contract path the rail's Last item and the matrix Last column show a
+The rail's Last item and the matrix Last column show a
 Halt only while it is current: the instance is stopped, or the Halt's `at` is
 at or after `identity.process_started_at` (the same check as the Status
 headline and the attention rank). A Halt from an earlier process stays visible
-only as history in the drawer's Last halt section. The legacy path records no
-Halt, so its Last cells show only the last finished attempt.
+only as history in the drawer's Last halt section.
 
 ## Contract Attempt timeline
 

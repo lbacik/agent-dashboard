@@ -5,23 +5,23 @@ A view of the managed instances on one Docker host, built from the telemetry sna
 ## Language
 
 **Poll outcome**:
-The dashboard's classification of one attempt to fetch a telemetry snapshot from a managed instance: a good snapshot, the agent unreachable, the operation unsupported, the snapshot failed, telemetry not supported by the agent's version, or contract mismatch (the contract-path refusal naming the `details.supported` contract the instance speaks).
+The dashboard's classification of one attempt to fetch a Status Snapshot from a managed instance: a good snapshot, the agent unreachable, the operation unsupported, the snapshot failed, or contract mismatch (the refusal naming the `details.supported` contract the instance speaks).
 _Avoid_: Poll result, health check, ping
 
 **Contract path**:
 How the dashboard polls a managed instance carrying the `io.github.lbacik.agent-operator.contract` label: `docker exec --user <exec-user> <container-id> /usr/local/bin/agentctl --contract 1 status` on the normal poll cycle, addressed in URLs by its `instance` label. Contract terms (Reach, Status Snapshot, instance state) are owned by the producer and defined in the [agent-operator-contract glossary](https://github.com/lbacik/agent-operator-contract/blob/main/CONTEXT.md); the dashboard only renders them.
 _Avoid_: v2 path, new telemetry
 
-**Legacy path**:
-How the dashboard polls a managed instance carrying only the legacy role label: the telemetry v1 exec (`agentctl telemetry --json` as `agent`), unchanged by the contract path. A container carrying both labels takes the contract path.
+**Legacy path** (retired, ADR 0018):
+How the dashboard used to poll a managed instance carrying only the legacy role label: the telemetry v1 exec, removed with the legacy readers. A container carrying only the role label is now an unsupported row and is never polled; a container carrying both labels takes the contract path.
 _Avoid_: Old path, v1 path
 
 **Reach**:
-How current the dashboard's view of a managed instance is: live, stale (the last good snapshot is shown but newer polls failed), unreachable, not running, or unsupported (the agent's version or schema is too old or too new to read).
+How current the dashboard's view of a managed instance is: live, stale (the last good snapshot is shown but newer polls failed), unreachable, not running, or unsupported (the container carries no contract label and is never polled, or the agent's contract is not supported).
 _Avoid_: Health, status, availability
 
 **Status headline**:
-One sentence the dashboard derives from a managed instance's reach and latest telemetry snapshot, saying what the instance is doing or what it needs from the operator. The agent never sends it.
+One sentence the dashboard derives from a managed instance's reach and latest Status Snapshot, saying what the instance is doing or what it needs from the operator. The agent never sends it.
 _Avoid_: Summary, status message, state
 
 **Attention rank**:
@@ -41,7 +41,7 @@ What an operator account may do: a viewer sees every view, Attempt logs included
 _Avoid_: Permission, access level
 
 **Control action**:
-An operator action the dashboard offers on a live managed instance that issues exactly one `agentctl` command to it (stop, stop after N attempts, resume, handoff now, next issue), bound to the container and repository the operator was looking at.
+An operator action the dashboard offers on a live managed instance that issues exactly one `agentctl` command to it (stop, stop after N attempts, resume, handoff now, next issue), bound to the instance name and repository the operator was looking at.
 _Avoid_: Button, command (the agent's term for what it records), operation
 
 **Control audit**:
@@ -57,11 +57,11 @@ The period during which one person is signed in to the dashboard in one browser,
 _Avoid_: Session, login
 
 **Attempt log**:
-One implementation attempt's event history on the managed instance's `/data` volume (`/data/logs/<issue>/<started_at>/`): the `attempt.json` summary, the `agent_output.json` event stream, and the numbered evidence files.
+One implementation attempt's event history, read from its Attempt Archive through the contract `attempts export` members: the `attempt.json` summary, the `events.jsonl` event stream, and the numbered evidence files.
 _Avoid_: Session, run log
 
 **Evidence file**:
-One numbered file an Attempt log event points at (`NNNN_tool_call.json`, `NNNN_tool_result.json`, `NNNN_model_response.txt`); the tool name comes only from the event's detail, never from the file.
+One numbered member of an Attempt Archive an event points at (`NNNN_tool_call.json`, `NNNN_tool_result.json`, `NNNN_model_response.txt`); the tool name comes only from the event's detail, never from the file.
 _Avoid_: Attachment, artifact
 
 **Set-password link**:
