@@ -77,13 +77,22 @@ from .charts import (
     undated_count,
 )
 from .config import Settings
+from .contract_actions import (
+    build_heuristic_actions,
+    build_id_actions,
+    manifest_has_action_fields,
+    merge_timeline,
+)
 from .contract_activity import (
     EVENTS_PATH,
     TRANSCRIPT_PATH,
     fetch_members,
+    find_manifest_activity,
     has_evidence,
+    known_action_mode,
     read_archive_events,
     read_transcript,
+    remember_action_mode,
 )
 from .contract_attempt import (
     ARTIFACT_PREVIEW_CAP,
@@ -900,6 +909,77 @@ def create_app(
 
                 return fetch_members(_once, paths, attempt_id=attempt_id)
 
+            # Since contract 1.2 the Attempt Archive manifest itself names
+            # the actions (``at``/``call_id``/``tool``/``origin``/
+            # ``conversation``), so Now / Last call come from a fresh complete
+            # ``attempts show`` manifest plus one multi-member export of the
+            # selected previews (two execs). The remembered mode keeps 1.0/1.1
+            # attempts on today's events path without an extra show exec.
+            manifest_actions: tuple | None = None
+            if row.state == "running" and known_action_mode(name, attempt_id) is not False:
+                try:
+                    show_exec = await gw.contract_attempt_show(
+                        row.container_id, row.exec_user, attempt_id
+                    )
+                except (GatewayError, ValueError):
+                    show_exec = None
+                if show_exec is not None:
+                    show = parse_contract_attempts_show(
+                        show_exec.stdout,
+                        show_exec.returncode,
+                        attempt_id=attempt_id,
+                    )
+                    if show.ok and show.summary is not None:
+                        if manifest_has_action_fields(show.manifest):
+                            manifest_actions = build_id_actions(show.manifest)
+                            remember_action_mode(name, attempt_id, True)
+                        else:
+                            remember_action_mode(name, attempt_id, False)
+            if manifest_actions is not None:
+                actions, _referenced = manifest_actions
+                activity = find_manifest_activity(actions)
+                wanted: list[str] = []
+                for ev in (
+                    activity.current[-1] if activity.state == "tool" else None,
+                    activity.last_call,
+                    activity.last_result,
+                    activity.last_message,
+                ):
+                    if ev is not None and ev.evidence is not None:
+                        if ev.evidence.file not in wanted:
+                            wanted.append(ev.evidence.file)
+                files: dict[str, bytes] = {}
+                file_error: str | None = None
+                if wanted:
+                    try:
+                        fetched = await export(wanted)
+                    except (GatewayError, ValueError) as exc:
+                        file_error = str(exc)
+                        fetched = None
+                    if fetched is not None and fetched.ok and fetched.members is not None:
+                        files = fetched.members
+                    elif fetched is not None:
+                        file_error = fetched.error
+                    else:
+                        file_error = file_error or "Could not read the Attempt archive."
+
+                async def read_member(file: str) -> tuple[bytes, bool]:
+                    if file not in files:
+                        raise FileNotFoundError(
+                            file_error or f"{file} is not in the Attempt archive"
+                        )
+                    data = files[file]
+                    return data[:ACTIVITY_EVIDENCE_CAP], len(data) > ACTIVITY_EVIDENCE_CAP
+
+                view = await preview_view(activity, read_member, datetime.now(UTC))
+                return page(
+                    activity=activity,
+                    log_url=contract_attempt_url(name, attempt_id),
+                    log_file_query=False,
+                    error=None,
+                    time_unknown=activity.time_unknown,
+                    **view,
+                )
             # The same Now / Last call panes as a legacy instance (ADR 0017),
             # read from the Attempt Archive: its events, then the (at most
             # four) Evidence files they name, in one more exec. When the

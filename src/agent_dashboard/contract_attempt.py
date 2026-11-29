@@ -121,7 +121,14 @@ def validate_export_path(path: Any) -> str:
 
 @dataclass(frozen=True)
 class ContractManifestEntry:
-    """One archive manifest entry: kind, path, size, media type and sha256."""
+    """One archive manifest entry: kind, path, size, media type and sha256.
+
+    Since contract 1.2 an entry may also carry the action link fields (``at``,
+    ``call_id``, ``tool``, ``origin``, ``conversation``) that tie tool calls
+    to their results and model outputs to their conversation; entries without
+    them read as 1.0/1.1 entries. ``index`` is the entry's position in the
+    ``attempts show`` manifest, used to order actions with equal timestamps.
+    """
 
     kind: str
     path: str
@@ -129,6 +136,12 @@ class ContractManifestEntry:
     media_type: str
     sha256: str
     size_text: str
+    at: str | None = None
+    call_id: str | None = None
+    tool: str | None = None
+    origin: str | None = None
+    conversation: str | None = None
+    index: int = 0
 
 
 #: Preview bound for one artifact member: previews stop reading after this
@@ -144,6 +157,108 @@ CHANGING_MESSAGE = (
 )
 
 
+#: Optional 1.2 manifest link fields. A validation failure confined to
+#: these fields quarantines just the field (with a warning); anything else
+#: (path, kind, size, hash) rejects the whole manifest.
+LINK_FIELD_NAMES = ("at", "call_id", "tool", "origin", "conversation")
+
+
+def sanitize_manifest_links(
+    manifest: Any, *, sealed: bool = False
+) -> tuple[list[Any], tuple[str, ...]]:
+    """Quarantine malformed optional action metadata, keeping core fields.
+
+    Returns ``(sanitized, warnings)``: a deep copy of the manifest list with
+    the offending link fields removed, plus one warning per quarantine. The
+    rules mirror the pinned library's cross-entry checks (a ``call_id`` used
+    twice in one kind, a Sealed ``tool_result`` without its ``tool_call``):
+    every entry sharing a duplicated ID loses its ``call_id``, and a Sealed
+    result without its call loses its ``call_id``, so ambiguous or unmatched
+    IDs render as separate rows and never pair. Never raises: garbage reads
+    back unchanged with no warnings, and the caller re-validates.
+    """
+    import copy
+
+    try:
+        entries = copy.deepcopy(manifest)
+    except Exception:
+        return [], ()
+    if not isinstance(entries, list):
+        return [], ()
+    warnings: list[str] = []
+    # Per-entry link fields: drop only the fields the library names.
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        problems = documents.validate_manifest_entry(entry, f"manifest[{position}]")
+        if not problems:
+            continue
+        prefix = f"manifest[{position}]."
+        guilty = {
+            problem[len(prefix) :].split(" ", 1)[0].split("'", 1)[0]
+            for problem in problems
+            if problem.startswith(prefix)
+        } & set(LINK_FIELD_NAMES)
+        if not guilty:
+            continue
+        if any(
+            problem.startswith(prefix) and problem[len(prefix):].split(" ", 1)[0].split("'", 1)[0]
+            not in LINK_FIELD_NAMES
+            for problem in problems
+        ):
+            continue
+        for field in sorted(guilty):
+            entries[position].pop(field, None)
+            warnings.append(
+                f"manifest[{position}].{field} quarantined: "
+                "malformed optional action metadata was ignored."
+            )
+    # Duplicated IDs: every entry sharing one loses its ``call_id``.
+    for kind in ("tool_call", "tool_result"):
+        seen: dict[str, list[int]] = {}
+        for position, entry in enumerate(entries):
+            if not isinstance(entry, dict) or entry.get("kind") != kind:
+                continue
+            call_id = entry.get("call_id")
+            if isinstance(call_id, str) and call_id:
+                seen.setdefault(call_id, []).append(position)
+        for call_id, positions in seen.items():
+            if len(positions) < 2:
+                continue
+            for position in positions:
+                assert isinstance(entries[position], dict)
+                entries[position].pop("call_id", None)
+            warnings.append(
+                f"call_id {call_id!r} quarantined: it names several {kind} "
+                "entries, so each renders separately."
+            )
+    # A Sealed result without its call loses its ``call_id``.
+    if sealed:
+        calls = {
+            entry.get("call_id")
+            for entry in entries
+            if isinstance(entry, dict)
+            and entry.get("kind") == "tool_call"
+            and isinstance(entry.get("call_id"), str)
+            and entry.get("call_id")
+        }
+        for position, entry in enumerate(entries):
+            if not isinstance(entry, dict) or entry.get("kind") != "tool_result":
+                continue
+            call_id = entry.get("call_id")
+            if (
+                isinstance(call_id, str)
+                and call_id
+                and call_id not in calls
+            ):
+                entries[position].pop("call_id", None)
+                warnings.append(
+                    f"call_id {call_id!r} quarantined: its tool_result has no "
+                    "tool_call in this Sealed archive, so it renders separately."
+                )
+    return entries, tuple(warnings)
+
+
 @dataclass(frozen=True)
 class ContractAttemptShow:
     """One parsed ``attempts show`` reply: header plus manifest."""
@@ -154,6 +269,7 @@ class ContractAttemptShow:
     summary: ContractAttempt | None = None
     manifest: tuple[ContractManifestEntry, ...] = ()
     still_changing: bool = False
+    manifest_warnings: tuple[str, ...] = ()
 
 
 def format_manifest_size(size: int) -> str:
@@ -185,7 +301,7 @@ def _envelope_error(stdout: bytes) -> tuple[str | None, str]:
     )
 
 
-def _read_manifest_entry(entry: Any) -> ContractManifestEntry | None:
+def _read_manifest_entry(entry: Any, index: int = 0) -> ContractManifestEntry | None:
     if documents.validate_manifest_entry(entry, "manifest") != []:
         return None
     assert isinstance(entry, dict)
@@ -206,6 +322,11 @@ def _read_manifest_entry(entry: Any) -> ContractManifestEntry | None:
         or not sha256
     ):
         return None
+
+    def _link(field: str) -> str | None:
+        value = entry.get(field)
+        return value if isinstance(value, str) and value else None
+
     return ContractManifestEntry(
         kind=kind,
         path=path,
@@ -213,6 +334,12 @@ def _read_manifest_entry(entry: Any) -> ContractManifestEntry | None:
         media_type=media_type,
         sha256=sha256,
         size_text=format_manifest_size(size),
+        at=_link("at"),
+        call_id=_link("call_id"),
+        tool=_link("tool"),
+        origin=_link("origin"),
+        conversation=_link("conversation"),
+        index=index,
     )
 
 
@@ -272,6 +399,30 @@ def parse_contract_attempts_show(
     if not isinstance(result, dict):
         return ContractAttemptShow(ok=False, error="Attempt not recognised")
     problems = documents.validate_attempts_show(result)
+    manifest_warnings: tuple[str, ...] = ()
+    if problems != []:
+        # A failure confined to optional action metadata quarantines just
+        # those fields (with warnings) instead of rejecting the manifest;
+        # anything else (paths, kinds, sizes, hashes, the attempt summary)
+        # still rejects it below. Never raises: sanitizing garbage simply
+        # re-validates dirty.
+        try:
+            sealed_hint = result.get("attempt", {}).get("sealed") is True
+        except AttributeError:
+            sealed_hint = False
+        sanitized, manifest_warnings = sanitize_manifest_links(
+            result.get("manifest"), sealed=sealed_hint
+        )
+        resanitized = (
+            {**result, "manifest": sanitized}
+            if isinstance(result, dict)
+            else result
+        )
+        if documents.validate_attempts_show(resanitized) == []:
+            result = resanitized
+            problems = []
+        else:
+            manifest_warnings = ()
     if problems != []:
         if "manifest" in " ".join(problems).lower():
             return ContractAttemptShow(
@@ -284,8 +435,8 @@ def parse_contract_attempts_show(
     manifest: list[ContractManifestEntry] = []
     raw_manifest = result.get("manifest")
     assert isinstance(raw_manifest, list)
-    for entry in raw_manifest:
-        parsed = _read_manifest_entry(entry)
+    for position, entry in enumerate(raw_manifest):
+        parsed = _read_manifest_entry(entry, position)
         if parsed is None:
             return ContractAttemptShow(
                 ok=False, error="Attempt manifest not recognised"
@@ -301,6 +452,7 @@ def parse_contract_attempts_show(
         summary=summary,
         manifest=tuple(manifest),
         still_changing=not summary.sealed,
+        manifest_warnings=manifest_warnings,
     )
 
 
