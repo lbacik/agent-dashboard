@@ -1,6 +1,6 @@
 # agent-dashboard
 
-A web dashboard for a fleet of [simple-coding-agent](https://github.com/lbacik/simple-coding-agent) containers on one Docker host. It discovers agent containers by image label, polls each one with `docker exec <container> agentctl telemetry --json`, and shows what every instance is doing: control state, the current attempt's token budget and context figures, and recent events. On live instances it can also send Control actions (see below); with control switched off it is a read-only view. By default it listens on loopback only (reach it through an SSH tunnel); optional [LAN mode](#lan-mode) puts every page behind a sign-in with [Operator accounts](#operator-accounts).
+A web dashboard for a fleet of [simple-coding-agent](https://github.com/lbacik/simple-coding-agent) containers on one Docker host. It discovers agent containers by their `io.github.lbacik.agent-operator.*` labels, polls each one with `docker exec --user <exec-user> <container> /usr/local/bin/agentctl --contract 1 status`, and shows what every instance is doing: control state, the current attempt's token budget and context figures, and recent events. A container without the contract label is not polled: it renders as a single unsupported Fleet row naming the missing labels. On live instances it can also send Control actions (see below); with control switched off it is a read-only view. By default it listens on loopback only (reach it through an SSH tunnel); optional [LAN mode](#lan-mode) puts every page behind a sign-in with [Operator accounts](#operator-accounts).
 
 - Design map: [Agent fleet dashboard: map](https://github.com/lbacik/simple-coding-agent/issues/222)
 - v1 specification of this project: [Define the dashboard project: repo, layout, stack and delivery slices](https://github.com/lbacik/simple-coding-agent/issues/228), which links the snapshot contract, discovery and Docker access decisions, and the UI prototype.
@@ -16,14 +16,16 @@ never waits for it. Its range selector is the drawer's: presets
 (`24h`/`7d`/`30d`/`90d`/`All`) plus a fleet-wide 90-day activity strip
 (click a day or drag across days). The chosen range is remembered in its
 own cookie, apart from the drawer's. Every instance is read in parallel
-with a bounded timeout, stopped ones through `docker cp`; an unreadable
+with a bounded timeout; an unreadable
 instance is listed under the charts and left out of the totals.
 
-Contract instances appear in the same Fleet view: a container carrying the
-`io.github.lbacik.agent-operator.contract` label is polled with
-`agentctl --contract 1 status` as its labelled exec user and shows its
-Reach, Status headline, Attention rank and backend. Control, activity,
-statistics and history widgets stay unavailable on those rows.
+Each managed instance carries the four `io.github.lbacik.agent-operator.*`
+discovery labels (`contract`, `instance`, `exec-user`, `backend`) and is
+polled with `agentctl --contract 1 status` as its labelled exec user,
+showing its Reach, Status headline, Attention rank and backend. A container
+carrying only the legacy role label renders as one unsupported Fleet row
+("no contract label: add the agent-operator discovery labels") with no
+polling, no reads and no Control actions.
 
 A stopped contract instance is never started to read it. The dashboard
 re-inspects the stopped container (`docker inspect`) and runs its image as a
@@ -39,49 +41,21 @@ mount destination makes the read unavailable with its reason instead of
 running; on a helper timeout the gateway removes the helper (`docker rm -f`)
 and retries the next cycle.
 
-## Attempt log view
+## Attempt history
 
 Each Managed instance's drawer links to its **Attempt history**
 (`/instances/{name}/history`), the list of its Implementation attempts,
-newest first. Every row links to that attempt's page
-(`/instances/{name}/attempts/{issue}/{started}`), which shows the attempt
-header beside the progress chart and the full ordered event stream of the
-Attempt log, server-paged at 200 rows with level/event/text filters. Events
-that point at an Evidence file offer an inline preview under the row
-(`open`, or `reply` for model responses; call/result pairs are matched by
-order and say so), with a formatted/raw toggle and a download link for the
-whole file.
-
-Stopped instances stay readable: `docker exec` fails on stopped containers,
-so the attempt list and the per-attempt event stream arrive via `docker cp`
-tree copies parsed dashboard-side ([ADR
-0005](docs/adr/0005-stopped-instance-logs-via-docker-cp.md)). A stopped
-instance whose volume is gone renders "its volume is gone or it holds no
-logs" instead of its log.
-
-Read paths (all on `/data/logs`, all built by the gateway, the only module
-that assembles Docker argv): `docker exec` runs fixed collectors on running
-instances — one exec for the whole attempts list, one for a single attempt's
-event stream, and `ls -1` for a run's file names — while stopped instances
-read the same bytes via `docker cp` tree copies (`/data/logs` for the list,
-one run directory for a single attempt), and single files arrive via
-`docker cp` (a tar stream the reader untars, expecting exactly one regular
-file).
-Previews show the first 256 KiB with a visible truncation marker and the
-true total; downloads stream the whole file. File names pass a read
-allow-list in the route layer and again inside the gateway, so traversal
-names are rejected before any Docker call.
-
-Caveat: the log layout is not a contract ([ADR
-0003](docs/adr/0003-read-attempt-logs-outside-the-agentctl-contract.md)). An
-agent release can move or rename these files and break the view until the
-dashboard follows; an unrecognised layout renders "layout not recognised",
-never an error.
+newest first, read through the contract `attempts list` (see [ADR
+0018](docs/adr/0018-retire-the-legacy-data-path.md)). Every row links to that
+attempt's page (below). Stopped instances stay readable without being
+started: the dashboard re-inspects the stopped container and reads its
+archive through the throwaway Offline Read helper, like the status poll. A
+stopped instance whose volume is gone renders "its volume is gone or it
+holds no logs" instead of its history.
 
 ## Contract Attempt page
 
-Contract instances (agentctl contract major 1) get their own Attempt page,
-reached from the contract Attempt history row and addressed by the opaque
+Each Attempt history row links to its Attempt page, addressed by the opaque
 Attempt ID (`/instances/{name}/attempt/{attempt-id}`, URL-encoded, e.g.
 `%2341%2F1`). The header comes from `attempts show <attempt-id>` (sealed
 state included, marked "still changing" while unsealed); the Contract Events
@@ -90,8 +64,7 @@ fetched with `attempts export <attempt-id> --path <path>` and server-paged
 at 200 rows with the shared level/event/text filters. The archive manifest
 is listed by kind with size and media type, and every row links its inline
 preview and download. ("Artifact" is the contract-domain word for one archive
-member, matching the agent API and the issue language; the legacy log layout
-instead calls these Evidence files.)
+member, matching the agent API and the issue language.)
 
 Artifact previews fetch one archive member with `attempts export --path`,
 stop after 256 KiB with a visible truncation marker and the manifest's true
@@ -110,7 +83,7 @@ it renders: a mismatch on an unsealed archive is re-fetched once, then
 reported as "changing, try again"; on a sealed archive it is an error.
 Artifact names pass the read allow-list in the route layer, so traversal
 names are rejected before any Docker call. In LAN mode, viewers can preview
-and download artifacts, the same access they have to legacy Evidence files.
+and download artifacts, like every other read.
 
 The export bound is 30 s without progress: an export that stalls that long
 is killed and reaped. Configure it with `--contract-export-timeout`
@@ -150,8 +123,8 @@ command, follows it through telemetry until it reaches a terminal state.
 A read-only helper, `agentctl command <id>` behind each card's "Check
 status" button, re-reads an outcome without sending anything.
 
-**Contract instances.** On a live contract instance the Control console
-(`06 // Control console` in the drawer) offers the two core actions,
+On a live instance the Control console
+(`01 // Control console` in the drawer) offers the two core actions,
 `stop` and `resume`, plus the capability-gated actions the latest good
 snapshot advertises in `identity.capabilities`: `stop --after N` (1–999,
 needs `stop-after`), `next issue <n>` (needs `next-issue`) and
@@ -160,8 +133,7 @@ needs `stop-after`), `next issue <n>` (needs `next-issue`) and
 actions are hidden, never inferred from the backend name or image, and
 recovery (`recovery_retry`, `recovery_release`) plus `errors_reset` are
 never offered. The same dashboard-wide control mode, request protection,
-LAN-mode Roles and container-ID plus repository check apply (the legacy
-minimum-version table does not apply). Every request carries a
+LAN-mode Roles and instance-name plus repository check apply. Every request carries a
 `--contract 1` argv of the pinned shape
 (`stop|resume`, `stop --after N`, `next issue <n>`, `handoff now`, each
 with space-separated `--request-id <dash-…> --expect-repo <owner/name>`,
@@ -504,7 +476,7 @@ remove a co-located agent instance's container.
 
 For the read-only view, then open `http://<host>:<port>` from another
 machine on the LAN; the fleet table is filled by label discovery plus
-`docker exec agentctl telemetry --json`, both executed by the host daemon
+`docker exec agentctl --contract 1 status`, both executed by the host daemon
 through the mounted socket.
 
 Environment variables (`.env`):
