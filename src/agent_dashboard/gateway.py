@@ -13,11 +13,9 @@ never polled, exec'd, copied or controlled (ADR 0018).
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import re
 import secrets
-import tarfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -486,79 +484,6 @@ def argv_contract_attempts_export_members(
     return argv
 
 
-def argv_attempt_history(container_id: str) -> list[str]:
-    """Argv for one Attempt log history exec: every attempt summary at once.
-
-    A single ``docker exec`` runs the fixed :data:`HISTORY_SCRIPT` with the
-    instance's Python; the only variable part is the validated container ID.
-    """
-    validate_container_id(container_id)
-    return [
-        "docker",
-        "exec",
-        "--user",
-        AGENT_USER,
-        container_id,
-        "python",
-        "-c",
-        HISTORY_SCRIPT,
-    ]
-
-
-def validate_attempt_ref(issue: int | str, started: str) -> tuple[int, str]:
-    """Validate one attempt reference; return ``(issue, dash-form started)``.
-
-    ``issue`` is digits (or a non-negative int); ``started`` is the UTC
-    start either as in ``attempt.json`` (``:``) or as in the log directory
-    name (``-``). Anything else raises :class:`ValueError` before an argv
-    is built, so no raw path ever reaches Docker.
-    """
-    if isinstance(issue, bool):
-        raise ValueError(f"invalid issue: {issue!r}")
-    if isinstance(issue, int):
-        if issue < 0:
-            raise ValueError(f"invalid issue: {issue!r}")
-        number = issue
-    elif isinstance(issue, str) and ATTEMPT_ISSUE_RE.fullmatch(issue):
-        number = int(issue)
-    else:
-        raise ValueError(f"invalid issue: {issue!r}")
-    if not isinstance(started, str):
-        raise ValueError(f"invalid attempt start: {started!r}")
-    if ATTEMPT_STARTED_COLON_RE.fullmatch(started):
-        date, clock = started.split("T", 1)
-        dash = f"{date}T{clock.replace(':', '-')}"
-    elif ATTEMPT_STARTED_DASH_RE.fullmatch(started):
-        dash = started
-    else:
-        raise ValueError(f"invalid attempt start: {started!r}")
-    return number, dash
-
-
-def argv_attempt_events(container_id: str, issue: int | str, started: str) -> list[str]:
-    """Argv for one Attempt log events exec: a single attempt's kept events.
-
-    A single ``docker exec`` runs the fixed :data:`ATTEMPT_EVENTS_SCRIPT`
-    with the instance's Python; besides the validated container ID the only
-    variable parts are the validated attempt reference (issue digits plus
-    the dash-form start), passed as plain argv arguments, never a path.
-    """
-    validate_container_id(container_id)
-    number, dash_started = validate_attempt_ref(issue, started)
-    return [
-        "docker",
-        "exec",
-        "--user",
-        AGENT_USER,
-        container_id,
-        "python",
-        "-c",
-        ATTEMPT_EVENTS_SCRIPT,
-        str(number),
-        dash_started,
-    ]
-
-
 def _misconfigured_note(instance: str, exec_user: str) -> str | None:
     """The misconfiguration reason for a contract row, or none when valid.
 
@@ -669,187 +594,6 @@ def parse_ps_output(output: str) -> list[ManagedInstance]:
                 marked.append(inst)
         return marked
     return instances
-
-
-def argv_attempt_log(container_id: str, issue: int | str, started: str) -> list[str]:
-    """Argv for one Attempt log read: a single attempt's full event stream.
-
-    A single ``docker exec`` runs the fixed :data:`ATTEMPT_LOG_SCRIPT`
-    with the instance's Python; besides the validated container ID the only
-    variable parts are the validated attempt reference (issue digits plus
-    the dash-form start), passed as plain argv arguments, never a path.
-    """
-    validate_container_id(container_id)
-    number, dash_started = validate_attempt_ref(issue, started)
-    return [
-        "docker",
-        "exec",
-        "--user",
-        AGENT_USER,
-        container_id,
-        "python",
-        "-c",
-        ATTEMPT_LOG_SCRIPT,
-        str(number),
-        dash_started,
-    ]
-
-
-def argv_attempt_tail_log(
-    container_id: str, issue: int | str, started: str
-) -> list[str]:
-    """Argv for one Attempt log tail read: a single attempt's newest events.
-
-    A single ``docker exec`` runs the fixed :data:`ATTEMPT_LOG_TAIL_SCRIPT`
-    with the instance's Python; besides the validated container ID the only
-    variable parts are the validated attempt reference (issue digits plus
-    the dash-form start), passed as plain argv arguments, never a path.
-    """
-    validate_container_id(container_id)
-    number, dash_started = validate_attempt_ref(issue, started)
-    return [
-        "docker",
-        "exec",
-        "--user",
-        AGENT_USER,
-        container_id,
-        "python",
-        "-c",
-        ATTEMPT_LOG_TAIL_SCRIPT,
-        str(number),
-        dash_started,
-    ]
-
-
-def argv_list_run_files(
-    container_id: str, issue: int | str, started: str
-) -> list[str]:
-    """Argv for one Attempt log run listing: the file names in a single run.
-
-    A single ``docker exec`` runs ``ls -1`` on the run directory; besides the
-    validated container ID the only variable parts are the validated attempt
-    reference (issue digits plus the dash-form start), joined into the path
-    inside the gateway, never from the request. No shell.
-    """
-    validate_container_id(container_id)
-    number, dash_started = validate_attempt_ref(issue, started)
-    return [
-        "docker",
-        "exec",
-        "--user",
-        AGENT_USER,
-        container_id,
-        "ls",
-        "-1",
-        f"/data/logs/{number}/{dash_started}",
-    ]
-
-
-#: Evidence files an Attempt log event points at: numbered tool call, tool
-#: result and model response files. ``agent_output.json`` and
-#: ``attempt.json`` are readable too (the stream download and the header),
-#: as are the setup/baseline/check command logs.
-EVIDENCE_FILE_RE = re.compile(
-    r"\d{4,}_(tool_call\.json|tool_result\.json|model_response\.txt)\Z"
-)
-COMMAND_LOG_RE = re.compile(r"(setup|baseline_check|check)_(stdout|stderr)\.log\Z")
-
-#: Single files readable by name, besides the numbered Evidence files.
-SINGLE_LOG_FILES = frozenset({"agent_output.json", "attempt.json"})
-
-#: Cap on an Evidence file or command log preview: the fragment shows the
-#: first bytes with a truncation notice past this size.
-EVIDENCE_PREVIEW_CAP = 256 * 1024
-
-#: One tar header block; the member header gives the file's total size.
-_TAR_BLOCK = 512
-
-#: A tar end-of-archive marker: two zero blocks, one suffices to reject.
-_ZERO_BLOCK = b"\0" * _TAR_BLOCK
-
-
-def validate_log_file(filename: str) -> str:
-    """Return the file name when it is on the read allow-list, else raise.
-
-    The check runs in the route layer before the gateway is called and again
-    here (defence in depth: the gateway must not trust its caller, because
-    ``docker cp`` resolves ``..`` and there is no other barrier). A name that
-    fails gives 404 in the route or :class:`ValueError` here; it never
-    reaches argv. ``transcripts/`` and everything under ``/data/state`` stay
-    unreachable, deliberately. Uses :func:`re.fullmatch`, never ``match``
-    with ``$``.
-    """
-    if (
-        isinstance(filename, str)
-        and filename
-        and (
-            EVIDENCE_FILE_RE.fullmatch(filename) is not None
-            or filename in SINGLE_LOG_FILES
-            or COMMAND_LOG_RE.fullmatch(filename) is not None
-        )
-    ):
-        return filename
-    raise ValueError(f"invalid log file: {filename!r}")
-
-
-def argv_read_file(
-    container_id: str, issue: int | str, started: str, filename: str
-) -> list[str]:
-    """Argv for one Evidence file read: ``docker cp`` streams a tar archive.
-
-    The validated attempt reference and file name are joined into the source
-    path inside the gateway; no raw path ever comes from the request. Never
-    ``-L``, never a directory.
-    """
-    validate_container_id(container_id)
-    number, dash_started = validate_attempt_ref(issue, started)
-    validate_log_file(filename)
-    return [
-        "docker",
-        "cp",
-        f"{container_id}:/data/logs/{number}/{dash_started}/{filename}",
-        "-",
-    ]
-
-
-def argv_copy_logs(container_id: str) -> list[str]:
-    """Argv for one stopped-instance Attempt log list: ``docker cp`` of ``/data/logs``.
-
-    The copy streams a tar archive of the whole logs tree; the dashboard
-    parses it without executing anything inside the container, so this read
-    works on stopped containers where ``docker exec`` fails. Besides the
-    validated container ID the argv carries only the fixed source path and
-    ``-``: no shell, no raw path, and the tar member names are re-validated
-    during parsing, never used in argv.
-    """
-    validate_container_id(container_id)
-    return [
-        "docker",
-        "cp",
-        f"{container_id}:/data/logs",
-        "-",
-    ]
-
-
-def argv_copy_run(container_id: str, issue: int | str, started: str) -> list[str]:
-    """Argv for one stopped-instance attempt read: ``docker cp`` of a run directory.
-
-    The copy streams a tar archive of the single run directory; the dashboard
-    parses ``attempt.json`` and ``agent_output.json`` out of it with the same
-    caps and tolerance as the running-instance exec collectors, so this read
-    works on stopped containers where ``docker exec`` fails. Besides the
-    validated container ID the only variable parts are the validated attempt
-    reference (issue digits plus the dash-form start), joined into the source
-    path inside the gateway, never from the request. Never ``-L``.
-    """
-    validate_container_id(container_id)
-    number, dash_started = validate_attempt_ref(issue, started)
-    return [
-        "docker",
-        "cp",
-        f"{container_id}:/data/logs/{number}/{dash_started}",
-        "-",
-    ]
 
 
 #: Offline Read for stopped contract instances (spec sections 3.2 and 12,
@@ -1233,16 +977,6 @@ def parse_inspect_offline(data: bytes) -> OfflineInspect:
     )
 
 
-@dataclass(frozen=True)
-class FileResult:
-    """One Evidence file read: ``content`` (up to the cap), its header size,
-    and whether the preview was truncated."""
-
-    content: bytes
-    total_size: int
-    truncated: bool
-
-
 async def _spawn_docker_cli(argv: list[str]):
     """Spawn the Docker CLI; raise when it cannot even start."""
     try:
@@ -1300,96 +1034,6 @@ async def _bounded_wait(proc, coro, timeout: float, error_cls, message: str):
     except BaseException:
         await _kill_and_reap(proc)
         raise
-
-
-class _NeedMoreTar(Exception):
-    """Internal: fewer than one tar header block read so far."""
-
-
-def _first_member_offset(data: bytes) -> tuple[int, int, str]:
-    """``(size, content offset, typeflag)`` of the tar stream's first member.
-
-    A byte-level header walk (pax extended headers are skipped) that tells
-    the streaming read exactly where the content starts, so at most the cap
-    is read before the ``docker cp`` process is killed. Raises
-    :class:`_NeedMoreTar` when fewer than one header block is available and
-    :class:`GatewayError` (``layout not recognised``) when the bytes are not
-    a tar stream or hold no file member.
-    """
-    pos = 0
-    while True:
-        if len(data) < pos + _TAR_BLOCK:
-            raise _NeedMoreTar()
-        header = data[pos : pos + _TAR_BLOCK]
-        if header == _ZERO_BLOCK:
-            raise GatewayError(
-                "layout not recognised: evidence archive holds no file"
-            )
-        try:
-            size = int(header[124:136].rstrip(b"\0 ").strip() or b"0", 8)
-        except ValueError as exc:
-            raise GatewayError(
-                "layout not recognised: evidence archive is not a tar stream"
-            ) from exc
-        if size < 0:
-            raise GatewayError(
-                "layout not recognised: evidence archive is not a tar stream"
-            )
-        typeflag = chr(header[156])
-        if typeflag in ("x", "X", "g"):
-            pos += _TAR_BLOCK + -(-size // _TAR_BLOCK) * _TAR_BLOCK
-            continue
-        return size, pos + _TAR_BLOCK, typeflag
-
-
-def _tar_first_member(data: bytes) -> tarfile.TarInfo | None:
-    """The tar stream's first member, parsed with ``tarfile`` streaming mode.
-
-    Returns ``None`` when the stream holds no member at all; raises
-    :class:`GatewayError` (``layout not recognised``) on anything else that
-    is not exactly one leading regular-file member's header.
-    """
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r|") as tar:
-            return tar.next()
-    except GatewayError:
-        raise
-    except (tarfile.TarError, EOFError, OSError, ValueError) as exc:
-        raise GatewayError(
-            "layout not recognised: evidence archive is not a tar stream"
-        ) from exc
-
-
-def _extract_single_member(data: bytes) -> bytes:
-    """The content of a tar stream holding exactly one regular-file member.
-
-    Anything else (no member, a directory or symlink member, several
-    members) is ``layout not recognised``.
-    """
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r|") as tar:
-            first = tar.next()
-            if first is None:
-                raise GatewayError(
-                    "layout not recognised: evidence archive holds no file"
-                )
-            if not first.isfile():
-                raise GatewayError(
-                    "layout not recognised: evidence archive holds no regular file"
-                )
-            extracted = tar.extractfile(first)
-            content = extracted.read() if extracted is not None else b""
-            if tar.next() is not None:
-                raise GatewayError(
-                    "layout not recognised: evidence archive holds several files"
-                )
-            return content
-    except GatewayError:
-        raise
-    except (tarfile.TarError, EOFError, OSError, ValueError) as exc:
-        raise GatewayError(
-            "layout not recognised: evidence archive is not a tar stream"
-        ) from exc
 
 
 class ProcessRunner(Protocol):
@@ -1512,35 +1156,30 @@ class AsyncSubprocessRunner:
 
 
 class DockerGateway:
-    """Runs discovery and telemetry execs through the Docker CLI.
+    """Runs discovery and contract execs through the Docker CLI.
 
-    ``timeout`` bounds discovery, telemetry, history and events execs;
-    ``log_timeout`` bounds the Attempt log full-stream read, which moves
-    more data. ``control_exec_timeout`` bounds the Control action and
-    command-status execs, which wait on the agent's own socket, so it must
-    stay greater than :data:`MIN_CONTROL_EXEC_TIMEOUT`. At most
-    :data:`LOG_MAX_CONCURRENT` Attempt log reads run at once on
-    ``_log_semaphore``, separate from the poll cycle's
-    ``max_concurrent_execs``; control execs never take that semaphore.
+    ``timeout`` bounds discovery and the offline re-inspect. Contract
+    operations run through the injectable ``process_runner`` seam with the
+    contract's own timeout policy (overridable per call); the default runner
+    is the existing async subprocess path
+    (:class:`AsyncSubprocessRunner`). ``control_exec_timeout`` bounds
+    contract mutation execs, which wait on the agent's own socket, so it
+    must stay greater than :data:`MIN_CONTROL_EXEC_TIMEOUT`.
 
     ``process_runner`` is the injectable seam every contract operation runs
     through; the default is the existing async subprocess path
-    (:class:`AsyncSubprocessRunner`). The legacy path keeps its own inline
-    spawn calls and is unchanged.
+    (:class:`AsyncSubprocessRunner`).
     """
 
     def __init__(
         self,
         timeout: float = 5.0,
-        log_timeout: float = LOG_EXEC_TIMEOUT,
         control_exec_timeout: float = DEFAULT_CONTROL_EXEC_TIMEOUT,
         process_runner: ProcessRunner | None = None,
         contract_export_timeout: float | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError(f"timeout must be positive: {timeout}")
-        if log_timeout <= 0:
-            raise ValueError(f"log timeout must be positive: {log_timeout}")
         # ``not x > floor`` (not ``x <= floor``) so NaN is also a startup
         # error: every comparison with NaN is False, including ``<=``.
         if not control_exec_timeout > MIN_CONTROL_EXEC_TIMEOUT:
@@ -1553,10 +1192,8 @@ class DockerGateway:
                 f"contract export timeout must be positive: {contract_export_timeout}"
             )
         self.timeout = timeout
-        self.log_timeout = log_timeout
         self.control_exec_timeout = control_exec_timeout
         self.contract_export_timeout = contract_export_timeout
-        self._log_semaphore = asyncio.Semaphore(LOG_MAX_CONCURRENT)
         self._control_in_flight: set[str] = set()
         self._offline_locks: dict[str, asyncio.Lock] = {}
         # One lock per container for Attempt Archive exports (issue #231):
@@ -1662,48 +1299,14 @@ class DockerGateway:
                     contract_by_id[container_id] = True
         return parse_ps_output("\n".join(rows_by_id.values()))
 
-    async def telemetry(self, container_id: str) -> TelemetryExec:
-        """Run one telemetry exec against a container ID (never a name).
-
-        The exit code is reported, not raised: the collector classifies each
-        exec into a poll outcome. Only a dashboard-side timeout raises
-        (:class:`TelemetryTimeoutError`), after killing and reaping the
-        client process.
-        """
-        proc = await self._run(argv_telemetry(container_id))
-        stdout, _stderr = await _bounded_wait(
-            proc,
-            proc.communicate(),
-            self.timeout,
-            TelemetryTimeoutError,
-            f"docker exec timed out after {self.timeout:g} s",
-        )
-        return TelemetryExec(stdout=stdout, returncode=proc.returncode)
-
     def control_in_flight(self, container_id: str) -> bool:
-        """True while a control or command-status exec for this container runs.
+        """True while a contract mutation exec for this container runs.
 
-        The collector checks this right before a telemetry exec (after taking
-        the poll semaphore) and skips that instance's poll while it holds.
+        The collector checks this right before a contract ``status`` poll
+        (after taking the poll semaphore) and skips that instance's poll
+        while it holds.
         """
         return container_id in self._control_in_flight
-
-    async def _run_control_exec(self, argv: list[str]) -> ControlExec:
-        """Spawn one control argv and report its stdout, stderr and exit code.
-
-        Exit codes are reported, not raised. A dashboard-side timeout kills
-        and reaps the client process, then raises
-        :class:`ControlTimeoutError`: killing the ``docker exec`` client does
-        not stop ``agentctl`` inside the container, so a timeout means
-        "outcome unknown".
-        """
-        return await self._process_runner.run(
-            argv,
-            timeout=self.control_exec_timeout,
-            timeout_error=ControlTimeoutError(
-                f"docker exec timed out after {self.control_exec_timeout:g} s"
-            ),
-        )
 
     async def contract_status(self, container_id: str, exec_user: str) -> ControlExec:
         """Run one contract ``status`` poll against a container ID (never a name).
@@ -1769,7 +1372,7 @@ class DockerGateway:
             proc,
             proc.communicate(),
             self.timeout,
-            TelemetryTimeoutError,
+            GatewayError,
             f"docker inspect timed out after {self.timeout:g} s",
         )
         if proc.returncode != 0:
@@ -2096,63 +1699,6 @@ class DockerGateway:
             )
         self._control_in_flight.add(container_id)
 
-    async def _run_single_control(self, container_id: str, argv: list[str]) -> ControlExec:
-        """Run one validated control argv in the per-container slot.
-
-        Claims the slot (raising :class:`ControlBusyError` when another
-        control exec for the same container is in flight, before anything is
-        spawned), runs the exec, and always releases the slot.
-        """
-        self._claim_control(container_id)
-        try:
-            return await self._run_control_exec(argv)
-        finally:
-            self._control_in_flight.discard(container_id)
-
-    async def control(
-        self,
-        container_id: str,
-        action: str,
-        *,
-        request_id: str,
-        n: int | str | None = None,
-        issue: int | str | None = None,
-        expect_repo: str | None = None,
-    ) -> ControlExec:
-        """Run one Control action against a container ID (never a name).
-
-        Exactly one ``agentctl`` command runs: there is no queue and no
-        automatic retry. The argv is built inside the gateway from validated
-        values, so a bad value raises :class:`ValueError` before any argv
-        exists. The exit code is reported, not raised. Raises only
-        :class:`DockerNotAvailableError` (nothing was sent),
-        :class:`ControlTimeoutError` (after killing and reaping the client)
-        and :class:`ControlBusyError` (another control exec for the same
-        container ID is in flight).
-        """
-        argv = argv_control(
-            container_id,
-            action,
-            request_id=request_id,
-            n=n,
-            issue=issue,
-            expect_repo=expect_repo,
-        )
-        return await self._run_single_control(container_id, argv)
-
-    async def command_status(self, container_id: str, request_id: str) -> ControlExec:
-        """Run one read-only ``agentctl command <id>`` status exec.
-
-        Shares the per-container control slot with :meth:`control`: a second
-        call for the same container while one is in flight raises
-        :class:`ControlBusyError` at once. Otherwise behaves like
-        :meth:`control`: validated argv, reported exit codes, and only
-        :class:`DockerNotAvailableError` or :class:`ControlTimeoutError`
-        raised.
-        """
-        argv = argv_command_status(container_id, request_id)
-        return await self._run_single_control(container_id, argv)
-
     async def _run_single_contract(
         self,
         container_id: str,
@@ -2163,9 +1709,9 @@ class DockerGateway:
     ) -> ControlExec:
         """Run one validated contract argv in the per-container control slot.
 
-        Claims the same slot as :meth:`control` (raising
-        :class:`ControlBusyError` when another control exec for the same
-        container is in flight), then runs through the injectable runner
+        Claims the control slot (raising :class:`ControlBusyError` when
+        another control exec for the same container is in flight), then
+        runs through the injectable runner
         with the contract's timeout policy for ``operation``. Contract
         ``status`` polls never take this slot: they keep being polled
         while a Control action is in flight. Exit codes are reported,
@@ -2203,8 +1749,7 @@ class DockerGateway:
         The agentctl argv is pinned (``stop``/``resume``/``stop --after
         N``/``next issue I``/``handoff now``, each with space-separated
         ``--request-id`` and ``--expect-repo``); ``--expect-repo`` is always
-        present and the legacy minimum-version table does not apply. Shares
-        the per-container control slot with :meth:`control`: a second call
+        present. Shares the per-container control slot: a second call
         for the same container raises :class:`ControlBusyError`. The bound
         is the contract's mutation policy (15 s). No automatic retry here:
         the caller retries ambiguous outcomes with the same request ID.
@@ -2228,322 +1773,4 @@ class DockerGateway:
         agentctl_argv = argv_contract_command(request_id)
         return await self._run_single_contract(
             container_id, agentctl_argv, exec_user=exec_user, operation="command"
-        )
-
-    async def attempt_events(
-        self, container_id: str, issue: int | str, started: str
-    ) -> TelemetryExec:
-        """Run one Attempt log events exec for a single attempt.
-
-        Like :meth:`telemetry` the exit code is reported, not raised: the
-        progress reader maps the stdout into limit readings. Only a
-        dashboard-side timeout raises (:class:`TelemetryTimeoutError`),
-        after killing and reaping the client process. An invalid container
-        ID or attempt reference raises :class:`ValueError` before anything
-        is spawned.
-        """
-        proc = await self._run(argv_attempt_events(container_id, issue, started))
-        stdout, _stderr = await _bounded_wait(
-            proc,
-            proc.communicate(),
-            self.timeout,
-            TelemetryTimeoutError,
-            f"docker exec timed out after {self.timeout:g} s",
-        )
-        return TelemetryExec(stdout=stdout, returncode=proc.returncode)
-
-    async def attempt_history(self, container_id: str) -> TelemetryExec:
-        """Run one Attempt log history exec against a container ID (never a name).
-
-        Like :meth:`telemetry` the exit code is reported, not raised: the
-        history reader maps the stdout into attempt summaries. Only a
-        dashboard-side timeout raises (:class:`TelemetryTimeoutError`), after
-        killing and reaping the client process. An invalid container ID
-        raises :class:`ValueError` before anything is spawned.
-        """
-        proc = await self._run(argv_attempt_history(container_id))
-        stdout, _stderr = await _bounded_wait(
-            proc,
-            proc.communicate(),
-            self.timeout,
-            TelemetryTimeoutError,
-            f"docker exec timed out after {self.timeout:g} s",
-        )
-        return TelemetryExec(stdout=stdout, returncode=proc.returncode)
-
-    async def attempt_log(
-        self, container_id: str, issue: int | str, started: str
-    ) -> TelemetryExec:
-        """Run one Attempt log read for a single attempt's full event stream.
-
-        Like :meth:`telemetry` the exit code is reported, not raised: the
-        Attempt log reader maps the stdout into the header and the ordered
-        event rows. The read is bounded by ``log_timeout`` (not ``timeout``)
-        and at most :data:`LOG_MAX_CONCURRENT` such reads run at once on the
-        log semaphore, separate from the poll cycle's ``max_concurrent_execs``.
-        An invalid container ID or attempt reference raises
-        :class:`ValueError` before anything is spawned.
-        """
-        argv = argv_attempt_log(container_id, issue, started)
-        async with self._log_semaphore:
-            proc = await self._run(argv)
-            stdout, _stderr = await _bounded_wait(
-                proc,
-                proc.communicate(),
-                self.log_timeout,
-                AttemptLogTimeoutError,
-                f"docker exec timed out after {self.log_timeout:g} s",
-            )
-            return TelemetryExec(stdout=stdout, returncode=proc.returncode)
-
-    async def attempt_tail_log(
-        self, container_id: str, issue: int | str, started: str
-    ) -> TelemetryExec:
-        """Run one Attempt log tail read for a single attempt's newest events.
-
-        Like :meth:`attempt_log` the exit code is reported, not raised: the
-        tail reader maps the stdout into the header and the newest ordered
-        event rows with file line numbers (``seq``). The read is bounded by
-        ``log_timeout`` (at most :data:`LOG_TAIL_CAP` parsed bytes plus a
-        chunked line count) and shares the log semaphore with the other
-        Attempt log reads. An invalid container ID or attempt reference raises
-        :class:`ValueError` before anything is spawned.
-        """
-        argv = argv_attempt_tail_log(container_id, issue, started)
-        async with self._log_semaphore:
-            proc = await self._run(argv)
-            stdout, _stderr = await _bounded_wait(
-                proc,
-                proc.communicate(),
-                self.log_timeout,
-                AttemptLogTimeoutError,
-                f"docker exec timed out after {self.log_timeout:g} s",
-            )
-            return TelemetryExec(stdout=stdout, returncode=proc.returncode)
-
-    async def list_run_files(
-        self, container_id: str, issue: int | str, started: str
-    ) -> list[str]:
-        """List the file names in one attempt's run directory with ``ls -1``.
-
-        Like :meth:`telemetry` the exit code is reported, not raised, except
-        that a non-zero exit means the run is not there and maps to
-        :class:`FileNotFoundError`. The read is bounded by ``log_timeout``
-        and shares the log semaphore with the other Attempt log reads. An
-        invalid container ID or attempt reference raises :class:`ValueError`
-        before anything is spawned.
-        """
-        argv = argv_list_run_files(container_id, issue, started)
-        number, dash_started = validate_attempt_ref(issue, started)
-        async with self._log_semaphore:
-            proc = await self._run(argv)
-            stdout, _stderr = await _bounded_wait(
-                proc,
-                proc.communicate(),
-                self.log_timeout,
-                AttemptLogTimeoutError,
-                f"docker exec timed out after {self.log_timeout:g} s",
-            )
-            if proc.returncode != 0:
-                raise FileNotFoundError(
-                    f"attempt not found: {number}/{dash_started}"
-                )
-            return [
-                line
-                for line in stdout.decode(errors="replace").splitlines()
-                if line
-            ]
-
-    async def _cp_bytes(self, argv: list[str], what: str) -> bytes:
-        """Drain one ``docker cp`` directory-tree copy into raw tar bytes.
-
-        Unlike :meth:`read_file` (exactly one regular-file member, capped),
-        a tree copy holds many members and is parsed by the caller, so the
-        whole stream is returned. The read shares the log semaphore with the
-        other Attempt log reads and is bounded by ``log_timeout``. A non-zero
-        exit naming a missing path (a gone volume, or logs never written)
-        maps to :class:`FileNotFoundError`; any other failure is a
-        :class:`GatewayError`.
-        """
-        async with self._log_semaphore:
-            proc = await self._run(argv)
-            stdout, stderr = await _bounded_wait(
-                proc,
-                proc.communicate(),
-                self.log_timeout,
-                AttemptLogTimeoutError,
-                f"docker cp timed out after {self.log_timeout:g} s",
-            )
-            if proc.returncode != 0:
-                detail = stderr.decode(errors="replace").strip()
-                lowered = detail.lower()
-                if "could not find" in lowered or "no such" in lowered:
-                    raise FileNotFoundError(f"{what} not found: {detail}")
-                reason = detail or f"docker cp exited with status {proc.returncode}"
-                raise GatewayError(reason)
-            return stdout
-
-    async def copy_logs(self, container_id: str) -> bytes:
-        """Copy ``/data/logs`` out of a managed instance as raw tar bytes.
-
-        The stopped-instance read path for the attempt list: ``docker cp``
-        works on stopped containers where ``docker exec`` fails. The argv
-        carries only the validated container ID plus the fixed source path
-        (see :func:`argv_copy_logs`); member names are re-validated while
-        parsing, never used in argv. A missing tree (a gone volume, or an
-        instance that never wrote logs) maps to :class:`FileNotFoundError`.
-        An invalid container ID raises :class:`ValueError` before anything
-        is spawned.
-        """
-        return await self._cp_bytes(argv_copy_logs(container_id), "attempt logs")
-
-    async def copy_run(
-        self, container_id: str, issue: int | str, started: str
-    ) -> bytes:
-        """Copy one attempt's run directory out as raw tar bytes.
-
-        The stopped-instance read path for a single attempt's header, event
-        stream and file listing: ``docker cp`` works on stopped containers
-        where ``docker exec`` fails. The argv carries only the validated
-        container ID plus the validated attempt reference joined into the
-        fixed source path (see :func:`argv_copy_run`). A missing run
-        directory maps to :class:`FileNotFoundError`. An invalid container
-        ID or attempt reference raises :class:`ValueError` before anything
-        is spawned.
-        """
-        argv = argv_copy_run(container_id, issue, started)
-        number, dash_started = validate_attempt_ref(issue, started)
-        return await self._cp_bytes(argv, f"attempt {number}/{dash_started}")
-
-    async def read_file(
-        self,
-        container_id: str,
-        issue: int | str,
-        started: str,
-        filename: str,
-        cap: int | None = EVIDENCE_PREVIEW_CAP,
-    ) -> FileResult:
-        """Read one Evidence file out of a managed instance with ``docker cp``.
-
-        The argv carries the validated container ID plus the validated
-        attempt reference and file name joined into the source path (never
-        ``-L``, never a directory, no shell); the file name passes the
-        allow-list here as well as in the route. ``docker cp`` streams a tar
-        archive to stdout, parsed in streaming mode (``r|``): exactly one
-        regular-file member is expected, anything else (a directory or
-        symlink member, zero or several members, a non-tar stream) is
-        ``layout not recognised``. The member header gives ``total_size``;
-        at most ``cap`` content bytes are read before the ``docker cp``
-        process is killed and reaped (``cap=None`` reads the whole file).
-        The exit status of ``docker cp`` itself is honoured: a missing file
-        is exit 1 with ``Could not find the file`` on stderr and maps to
-        :class:`FileNotFoundError`. The read is bounded by ``log_timeout``
-        and shares the log semaphore with the other Attempt log reads.
-        """
-        argv = argv_read_file(container_id, issue, started, filename)
-        if cap is not None and (
-            isinstance(cap, bool) or not isinstance(cap, int) or cap < 1
-        ):
-            raise ValueError(f"invalid cap: {cap!r}")
-        async with self._log_semaphore:
-            proc = await self._run(argv)
-            return await _bounded_wait(
-                proc,
-                self._read_cp_result(proc, filename, cap),
-                self.log_timeout,
-                AttemptLogTimeoutError,
-                f"docker cp timed out after {self.log_timeout:g} s",
-            )
-
-    async def _read_cp_result(
-        self, proc, filename: str, cap: int | None
-    ) -> FileResult:
-        """Drain one ``docker cp`` tar stream into a capped :class:`FileResult`.
-
-        Reads stdout chunk by chunk so a file over the cap stops the daemon
-        side early (kill and reap); the tar membership decision itself always
-        goes through ``tarfile`` in streaming mode. The byte-level header
-        walk (:func:`_first_member_offset`) only tells the loop where the
-        content starts, so at most the cap is read before the kill.
-        """
-        buf = bytearray()
-        size: int | None = None
-        offset = 0
-        regular = False
-        saw_non_regular = False
-        while True:
-            if (
-                size is not None
-                and regular
-                and cap is not None
-                and size > cap
-                and len(buf) >= offset + cap
-            ):
-                break
-            chunk = await proc.stdout.read(65536)
-            if not chunk:
-                break
-            buf += chunk
-            if size is None and not saw_non_regular and len(buf) >= _TAR_BLOCK:
-                try:
-                    size, offset, typeflag = _first_member_offset(bytes(buf))
-                except _NeedMoreTar:
-                    pass
-                except GatewayError:
-                    pass  # Ruled precisely at EOF over the full stream.
-                else:
-                    regular = typeflag in ("0", "\0")
-                    if not regular:
-                        saw_non_regular = True
-                        break
-        data = bytes(buf)
-        killed = bool(
-            size is not None
-            and regular
-            and cap is not None
-            and size > cap
-            and len(data) >= offset + cap
-        )
-        if killed:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        else:
-            # The loop left early only for a non-regular first member; drain
-            # the rest so stderr can be read without deadlocking the pipes.
-            while await proc.stdout.read(65536):
-                pass
-        stderr = await proc.stderr.read()
-        returncode = await proc.wait()
-        if returncode != 0 and b"could not find the file" in stderr.lower():
-            raise FileNotFoundError(f"evidence file not found: {filename!r}")
-        if killed:
-            # The preview stops at the cap, so a trailing second member
-            # cannot be checked; the buffered head always holds the full
-            # header blocks, which tarfile confirms as one regular file.
-            # This is deliberate: the spec's kill-after-cap rule takes
-            # precedence over its exactly-one-member rule on the truncated
-            # path, because confirming a trailer would mean reading past
-            # the cap. Full (unkilled) reads still enforce exactly one.
-            first = _tar_first_member(data)
-            if first is None or not first.isfile():
-                raise GatewayError(
-                    "layout not recognised: "
-                    "evidence archive holds no regular file"
-                )
-            content = data[offset : offset + (cap if cap is not None else 0)]
-            total = first.size
-        elif saw_non_regular:
-            raise GatewayError(
-                "layout not recognised: "
-                "evidence archive holds no regular file"
-            )
-        else:
-            content = _extract_single_member(data)
-            total = size if size is not None else len(content)
-        return FileResult(
-            content=content,
-            total_size=total,
-            truncated=total > len(content),
         )

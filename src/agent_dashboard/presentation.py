@@ -2,10 +2,10 @@
 
 Reach is how current the dashboard's view of a managed instance is; the
 status headline is the one sentence derived from the reach and the latest
-telemetry snapshot; the attention rank orders rows so the instances needing
-the operator first come first. Snapshot contents are interpreted through the
-tolerant snapshot reader (``snapshot.py``): version skew never breaks the
-table.
+contract snapshot; the attention rank orders rows so the instances needing
+the operator first come first. A ``schema_version`` higher than this
+dashboard reads keeps only the stable fields, so the instance renders as
+unsupported rather than live.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from .collector import (
     TIMEOUT,
     UNSUPPORTED_OPERATION,
 )
-from .snapshot import SnapshotDetail, is_unsupported_schema
+from .contract_status import is_unsupported_schema
 
 LIVE = "live"
 STALE = "stale"

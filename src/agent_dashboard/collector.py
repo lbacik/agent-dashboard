@@ -1,14 +1,12 @@
-"""Poll cycle: fetch one telemetry snapshot per running instance.
+"""Poll cycle: fetch one contract snapshot per running instance.
 
-Each cycle discovers the fleet, then runs one exec against every running
-container (at most one exec in flight per instance, at most
-``max_concurrent_execs`` overall): legacy instances keep ``telemetry``
-v1, while contract-path instances poll with ``agentctl --contract 1
-status`` as their labelled exec user (ADR 0014). Stopped contract-path
-instances are read offline instead (``docker exec`` fails on stopped
-containers): one Offline Read ``status`` per stopped instance per stop,
-through the same shared semaphore. Misconfigured and duplicated rows are
-never polled. Each exec is classified into a poll outcome:
+Each cycle discovers the fleet, then runs one ``agentctl --contract 1
+status`` exec against every running contract-path instance as its labelled
+exec user (ADR 0014), at most ``max_concurrent_execs`` overall. Stopped
+contract-path instances are read offline instead (``docker exec`` fails on
+stopped containers): one Offline Read ``status`` per stopped instance per
+stop, through the same shared semaphore. Misconfigured and duplicated rows
+are never polled. Each exec is classified into a poll outcome:
 
 - exit 0 with a JSON snapshot -> good snapshot;
 - a JSON error object -> its ``code`` (``agent_unreachable``,
@@ -57,8 +55,6 @@ from .gateway import (
     DockerNotAvailableError,
     GatewayError,
     ManagedInstance,
-    TelemetryExec,
-    TelemetryTimeoutError,
 )
 
 GOOD = "good"
@@ -121,51 +117,6 @@ class InstancePoll:
 
 def _outcome(kind: str, reason: str, now: float) -> PollOutcome:
     return PollOutcome(kind=kind, reason=reason, at=now)
-
-
-def _not_supported(now: float) -> tuple[PollOutcome, None]:
-    return _outcome(NOT_SUPPORTED, NOT_SUPPORTED_REASON, now), None
-
-
-# Error codes the agent can report; a JSON error object is handled by its
-# code whatever the exit status (the contract gives them exits 1 and 2).
-ERROR_CODE_KINDS = frozenset(
-    {AGENT_UNREACHABLE, UNSUPPORTED_OPERATION, SNAPSHOT_FAILED}
-)
-
-
-def classify_telemetry(
-    stdout: bytes, returncode: int, *, now: float
-) -> tuple[PollOutcome, dict[str, Any] | None]:
-    """Classify one finished exec into a poll outcome plus snapshot (if good).
-
-    Only exit 0 with a JSON snapshot is good; a nonzero exit with a payload
-    that is not a recognised error object means the agent answered but the
-    snapshot failed, so the last good snapshot stays visible as stale.
-    """
-    try:
-        payload = json.loads(stdout)
-    except ValueError:
-        return _not_supported(now)
-    if not isinstance(payload, dict):
-        return _not_supported(now)
-    if payload.get("ok") is False:
-        error = payload.get("error")
-        code = error.get("code") if isinstance(error, dict) else None
-        message = error.get("message") if isinstance(error, dict) else None
-        if code in ERROR_CODE_KINDS:
-            return _outcome(str(code), str(message or code), now), None
-        if message:
-            reason = f"{message} (code: {code})"
-        else:
-            reason = f"unknown error code: {code!r}"
-        return _outcome(SNAPSHOT_FAILED, reason, now), None
-    if returncode != 0:
-        return (
-            _outcome(SNAPSHOT_FAILED, f"agentctl exited with status {returncode}", now),
-            None,
-        )
-    return _outcome(GOOD, "", now), payload
 
 
 def classify_contract_status(
@@ -281,40 +232,18 @@ async def _poll_one(
     semaphore: asyncio.Semaphore,
     now: float,
 ) -> tuple[str, InstancePoll] | None:
-    """One exec for one running instance, bounded by the shared semaphore.
+    """One contract ``status`` exec for one running instance.
 
-    A running legacy instance with a control exec in flight gets no exec
-    this cycle; a misconfigured or duplicated row never gets one either:
-    ``None`` stands for "skipped", so ``apply_cycle`` keeps its previous
-    poll outcome and snapshot. The skip is not counted as a failure. The
-    control-slot check runs right before the exec, after taking the poll
-    semaphore. Contract-path instances keep being polled while a Control
-    action is in flight (their ``status`` poll never takes the control
-    slot); legacy ones keep telemetry v1.
+    A misconfigured or duplicated row never gets an exec: ``None`` stands
+    for "skipped", so ``apply_cycle`` keeps its previous poll outcome and
+    snapshot. The skip is not counted as a failure. The ``status`` poll
+    never takes the control slot, so instances keep being polled while a
+    Control action is in flight.
     """
     if instance.note is not None:
         return None
     async with semaphore:
-        if instance.path == CONTRACT_PATH:
-            return await _poll_contract_one(gateway, instance, now)
-        in_flight = getattr(gateway, "control_in_flight", None)
-        if in_flight is not None and in_flight(instance.container_id):
-            return None
-        try:
-            exec_result: TelemetryExec = await gateway.telemetry(instance.container_id)
-        except TelemetryTimeoutError as exc:
-            # The gateway's message carries the budget that actually fired.
-            return instance.container_id, InstancePoll(
-                _outcome(TIMEOUT, str(exc), now), None
-            )
-        except GatewayError as exc:
-            return instance.container_id, InstancePoll(
-                _outcome(AGENT_UNREACHABLE, str(exc), now), None
-            )
-        outcome, snapshot = classify_telemetry(
-            exec_result.stdout, exec_result.returncode, now=now
-        )
-        return instance.container_id, InstancePoll(outcome, snapshot)
+        return await _poll_contract_one(gateway, instance, now)
 
 
 async def _poll_contract_one(
@@ -433,7 +362,7 @@ async def run_cycle(
     max_concurrent_execs: int = 4,
     now: float | None = None,
 ) -> None:
-    """Run one poll cycle: discovery, then telemetry for running instances.
+    """Run one poll cycle: discovery, then contract status for running instances.
 
     A discovery failure keeps the previous rows and records the reason; a
     removed container disappears; running containers get one exec each,
