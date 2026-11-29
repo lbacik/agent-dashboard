@@ -6,22 +6,12 @@ attempt.
 
 from __future__ import annotations
 
-import asyncio
-import json
-
-from fake_gateway import FakeGateway
-from fastapi.testclient import TestClient
-
-from agent_dashboard.app import create_app
 from agent_dashboard.attempt_log import (
     event_names,
     filter_events,
     level_options,
     read_attempt_log,
 )
-from agent_dashboard.config import load_settings
-from agent_dashboard.fleet import FleetState
-from agent_dashboard.gateway import ManagedInstance
 
 STARTED_DASH = "2026-09-27T16-33-43.385090Z"
 STARTED_COLON = "2026-09-27T16:33:43.385090Z"
