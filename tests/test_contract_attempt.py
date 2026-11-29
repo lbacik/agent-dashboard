@@ -1239,9 +1239,11 @@ def test_undated_and_invalid_timestamps_sort_last_in_order():
     actions, _ = build_id_actions((early, late, invalid))
     merged = merge_timeline((event,), actions)
     # Offsets normalize to UTC (tie at 09:00:05Z, manifest index breaks it);
-    # missing/invalid timestamps sort last in source order.
-    assert [row.kind for row in merged] == ["action", "action", "action", "event"]
-    assert [row.action.order for row in merged[:3] if row.action] == [3, 5, 1]
+    # undated rows sort last with events before actions.
+    assert [row.kind for row in merged] == ["action", "action", "event", "action"]
+    assert [row.action.order for row in merged[:2] if row.action] == [3, 5]
+    assert merged[2].kind == "event"
+    assert merged[3].action is not None and merged[3].action.order == 1
 
 
 def test_heuristic_pairs_carry_the_order_note():
