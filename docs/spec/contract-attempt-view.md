@@ -33,7 +33,7 @@ exists (shape, then membership: the instance must have listed it).
 | `/instances/{name}/attempt/{attempt_id}/artifact?path=…` | htmx fragment: preview of one manifest artifact, verified per slot. Query: `raw=1` for the unformatted text |
 | `/instances/{name}/attempt/{attempt_id}/artifact/download?path=…` | The whole verified artifact as an attachment |
 | `/instances/{name}/attempt/{attempt_id}/transcript?file=…` | htmx fragment: one transcript-derived Evidence fragment (fallback only). Query: `download=1` for the whole fragment |
-| `/instances/{name}/attempt/{attempt_id}/manifest` | The complete archive manifest as a JSON download, rebuilt from the authorized Attempt show data |
+| `/instances/{name}/attempt/{attempt_id}/manifest` | The complete archive manifest as a JSON download, served exactly as the authorized Attempt show reply carried it (re-serialized JSON equality: unknown fields and quarantined original values included) |
 
 Entry point: the Attempt history row links to the Attempt page. Unlike the
 history handlers (which read fleet state), these handlers call the gateway
@@ -52,10 +52,11 @@ on demand; the container ID comes from the fleet row for `{name}`.
 - **Fallback actions** on a 1.0/1.1 archive come from the archive event rows
   naming Evidence files (or the transcript's synthetic rows when the events
   name none), paired FIFO per `(tool, thread)` and labelled
-  `paired by order`. The transcript member is verified against its manifest
-  entry first; its synthetic files are served only through the fragment
-  path, which names the verified source and never claims an independent
-  `sha256`.
+  `paired by order`. The fallback Last call shows the time-unknown note
+  when the selected complete call has no parseable call timestamp. The
+  transcript member is verified against its manifest entry first; its
+  synthetic files are served only through the fragment path, which names
+  the verified source and never claims an independent `sha256`.
 
 ## 4. Timeline rules
 
@@ -73,7 +74,10 @@ on demand; the container ID comes from the fleet row for `{name}`.
   call; fallback actions use their source event or transcript timestamp.
   Contract Events are preserved even when an artifact appears to describe
   the same activity.
-- **Row layout.** Each action row shows the tool, conversation and origin
+- **Row layout.** Rows render under `#/Time/Level/Kind/Detail`: event rows
+  carry their level badge (plain text for unknown levels) and action rows
+  carry an `INFO` badge, matching the level filter's action-is-`INFO`
+  semantics. Each action row shows the tool, conversation and origin
   tags when supplied, and an "open" action (`open call` / `open result` for
   pairs, `open` for model outputs). Call and result open together in slots
   under the row. Exact `call_id` pairs carry no `paired by order` note;
@@ -92,9 +96,9 @@ on demand; the container ID comes from the fleet row for `{name}`.
 Below the timeline a closed `<details>` section lists the complement of
 artifact paths no action refers to (so unknown kinds and unrepresented
 artifacts stay discoverable), with sizes; every manifest artifact keeps its
-Preview / download links. The complete-manifest download is rebuilt from
-the authorized show data (a path-filtered export is never assumed
-complete).
+Preview / download links. The complete-manifest download serves the show reply's manifest unchanged
+(re-serialized JSON equality, unknown fields and quarantined original
+values included); a path-filtered export is never assumed complete.
 
 ## 6. Verification and tolerance
 

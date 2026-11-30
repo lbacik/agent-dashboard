@@ -422,6 +422,60 @@ def test_sealed_cache_serves_attempt_without_a_helper(tmp_path):
     assert len(gateway.offline_export_calls) == export_calls
 
 
+def test_sealed_cache_manifest_download_serves_raw_manifest(tmp_path):
+    lines = _events_lines()
+    entries = [_manifest_entry("events", "events.jsonl", lines, "application/x-ndjson")]
+    tool = _manifest_entry(
+        "tool_call", "artifacts/0001_tool_call.json", b"{}", "application/json"
+    )
+    # Strictly valid (the cache only stores those): an unknown field rides
+    # along. Quarantined members are never cached by design; the live route
+    # serves them verbatim instead (covered in test_contract_attempt.py).
+    tool.update(
+        {
+            "at": "2026-11-06T08:50:01Z",
+            "call_id": "toolu_01",
+            "tool": "Read",
+            "future_note": "kept verbatim",
+        }
+    )
+    entries.append(tool)
+    show = ControlExec(
+        stdout=json.dumps(_show_payload(entries)).encode(),
+        stderr=b"",
+        returncode=0,
+    )
+    events_tar = _export_tar([entries[0]], {"events.jsonl": lines})
+    cache = SealedArchiveCache(tmp_path / "cache")
+    fleet = FleetState()
+    gateway = FakeGateway([_stopped("down-1", "abc123")])
+    asyncio.run(run_cycle(fleet, gateway, now=1000.0))
+    gateway.set_inspect("abc123", _inspect())
+    gateway.set_offline_attempt_show(IMAGE, ATTEMPT, show)
+    gateway.set_offline_attempt_export(
+        IMAGE, ATTEMPT, "events.jsonl",
+        ControlExec(stdout=events_tar, stderr=b"", returncode=0),
+    )
+    remember_attempt_ids("down-1", [ATTEMPT])
+    app = create_app(
+        state=fleet, settings=Settings(poll_interval=5.0),
+        gateway=gateway, start_poller=False, sealed_archive_cache=cache,
+    )
+    client = TestClient(app, base_url="http://localhost")
+    page = client.get(f"/instances/down-1/attempt/{ENCODED_ATTEMPT}")
+    assert page.status_code == 200
+    show_calls = len(gateway.offline_show_calls)
+    assert show_calls >= 1
+    for _ in range(2):
+        response = client.get(f"/instances/down-1/attempt/{ENCODED_ATTEMPT}/manifest")
+        assert response.status_code == 200
+        doc = json.loads(response.content)
+        assert doc["attempt_id"] == ATTEMPT
+        assert doc["sealed"] is True
+        assert doc["files"] == entries
+    assert len(gateway.offline_show_calls) == show_calls
+
+
 def test_concurrent_offline_history_serializes_on_the_lock():
     async def _main():
         gateway = FakeGateway([])

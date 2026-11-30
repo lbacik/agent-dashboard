@@ -302,6 +302,12 @@ def create_app(
     app.state.auth_clock = auth_clock
     app.state.sign_in_delay = SignInDelay(clock=auth_clock)
     app.state.password_hasher = password_hasher
+    # Remembered per-attempt action mode for the live Activity widget: True
+    # reads Now / Last call from the 1.2 manifest action fields, False keeps
+    # the 1.0/1.1 event parsers. App-scoped like the other caches, so tests
+    # get isolation from separate app instances.
+    action_mode_store = ActionModeCache()
+    app.state.action_mode_cache = action_mode_store
     if lan_mode:
         # Startup cleanup (spec 5.6): ended sessions are deleted when the
         # store opens, so a restart never keeps one. A restart itself signs
@@ -848,7 +854,7 @@ def create_app(
         # 1.2 attempt with no action entries yet is checked again on the
         # next refresh instead of staying on the heuristic path.
         manifest_actions: tuple | None = None
-        if row.state == "running" and known_action_mode(name, attempt_id) is not False:
+        if row.state == "running" and action_mode_store.known(name, attempt_id) is not False:
             try:
                 show_exec = await gw.contract_attempt_show(
                     row.container_id, row.exec_user, attempt_id
@@ -864,9 +870,9 @@ def create_app(
                 if show.ok and show.summary is not None:
                     if manifest_has_action_fields(show.manifest):
                         manifest_actions = build_id_actions(show.manifest)
-                        remember_action_mode(name, attempt_id, True)
+                        action_mode_store.remember(name, attempt_id, True)
                     elif contract_predates_action_fields(show.contract):
-                        remember_action_mode(name, attempt_id, False)
+                        action_mode_store.remember(name, attempt_id, False)
         if manifest_actions is not None:
             actions, _referenced = manifest_actions
             activity = find_manifest_activity(actions)
@@ -1254,10 +1260,10 @@ def create_app(
 
         Returns ``(row, show, from_cache)``. Guard and show failures return
         ``on_error(kind, message, status, row)``, where kind names the
-        failed step (``unknown_instance``, ``legacy_instance``,
+        failed step (``unknown_instance``, ``unsupported_instance``,
         ``invalid_id``, ``unknown_attempt``, ``missing_user`` or ``show``)
         and row is None only for an unknown instance. The conventional
-        status is 404 for an unknown instance, a legacy instance, an
+        status is 404 for an unknown instance, an unsupported instance, an
         invalid reference or an unknown Attempt, 404 for a missing Attempt
         show and 200 otherwise; a route whose established status differs
         (the transcript fragment answers an unknown instance with 200)
@@ -1272,8 +1278,8 @@ def create_app(
                 404,
                 None,
             )
-        if not is_contract_row(row):
-            return on_error("legacy_instance", LEGACY_ATTEMPT_MESSAGE, 404, row)
+        if not is_readable_contract_row(row):
+            return on_error("unsupported_instance", UNSUPPORTED_ROW_MESSAGE, 404, row)
         try:
             validate_attempt_id_shape(attempt_id)
         except ValueError as exc:

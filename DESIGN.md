@@ -111,6 +111,10 @@ context, Turns and Cache hit rate cells, the cockpit's six numbered
 modules in their columns (04 with the same Main context block and Spend
 by origin table), and the Activity widget's Now / Last call panes
 (ADR 0017, rendering now from the contract path only per ADR 0019).
+When the selected complete call carries no parseable call timestamp, the
+Last call pane shows the "Last call time is unknown" note; this holds for
+both the 1.2 manifest action path and the 1.0/1.1 event fallback, which
+keep their own Last-call selection.
 Figures the snapshot does not report render as `unknown` /
 `not applicable` with the same fallback lines. Direct contract-view tests
 pin the views; adding, removing or renaming a view element means updating

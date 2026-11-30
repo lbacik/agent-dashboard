@@ -415,9 +415,9 @@ def parse_contract_attempts_show(
     ambiguous_positions: frozenset[int] = frozenset()
     # The manifest exactly as the authorized reply carried it, kept before
     # any quarantine below rewrites it: unknown fields and quarantined
-    # original values survive for the complete-manifest download.
+    # original values survive for the complete-manifest download. The
+    # sanitizer deep-copies, so this list is never mutated in place.
     raw = result.get("manifest")
-    raw_manifest: tuple[Any, ...] = tuple(raw) if isinstance(raw, list) else ()
     if problems != []:
         # A failure confined to optional action metadata quarantines just
         # those fields (with warnings) instead of rejecting the manifest;
@@ -448,9 +448,12 @@ def parse_contract_attempts_show(
     if summary is None:
         return ContractAttemptShow(ok=False, error="Attempt not recognised")
     manifest: list[ContractManifestEntry] = []
-    raw_manifest = result.get("manifest")
-    assert isinstance(raw_manifest, list)
-    for position, entry in enumerate(raw_manifest):
+    # Entries parse from the sanitized manifest (``result`` may hold the
+    # quarantined copy): the timeline pairs on clean link fields, while the
+    # download below serves the pre-quarantine ``raw`` list unchanged.
+    sanitized_manifest = result.get("manifest")
+    assert isinstance(sanitized_manifest, list)
+    for position, entry in enumerate(sanitized_manifest):
         parsed = _read_manifest_entry(entry, position)
         if parsed is None:
             return ContractAttemptShow(
@@ -475,7 +478,7 @@ def parse_contract_attempts_show(
             if isinstance(payload.get("contract"), str)
             else None
         ),
-        raw_manifest=raw_manifest,
+        raw_manifest=tuple(raw) if isinstance(raw, list) else (),
     )
 
 

@@ -34,8 +34,11 @@ from agent_dashboard.app import create_app
 from agent_dashboard.attempt_log import read_log_event
 from agent_dashboard.collector import run_cycle
 from agent_dashboard.config import Settings
+from agent_dashboard.contract_actions import ActionMember, TimelineAction
 from agent_dashboard.contract_activity import (
+    ActionModeCache,
     fetch_members,
+    find_manifest_activity,
     read_archive_events,
 )
 from agent_dashboard.fleet import FleetState
@@ -723,3 +726,136 @@ def test_collapse_and_live_summary_keep_working():
     assert "hx-swap=\"innerHTML show" not in drawer
     fragment = client.get("/instances/work/activity").text
     assert "activity-sum" in fragment
+
+
+# --- time-unknown note --------------------------------------------------------
+
+
+def _paired_lines(call_ts, result_ts):
+    return _parsed(
+        [
+            _ev(
+                "tool_call",
+                "Bash [main] -> 0001_tool_call.json",
+                timestamp=call_ts,
+            ),
+            _ev(
+                "tool_result",
+                "Bash [main] -> 0002_tool_result.json",
+                timestamp=result_ts,
+            ),
+        ]
+    )
+
+
+def test_find_activity_marks_undated_last_call_time_unknown():
+    dated = _paired_lines("2026-09-27T16:34:00Z", "2026-09-27T16:34:09Z")
+    assert find_activity(dated).time_unknown is False
+    assert find_activity(dated).last_call is not None
+    undated = _paired_lines("", "")
+    assert find_activity(undated).time_unknown is True
+    assert find_activity(undated).last_call is not None
+    mixed = _paired_lines("", "2026-09-27T16:34:09Z")
+    assert find_activity(mixed).last_call is not None
+    assert find_activity(mixed).time_unknown is True
+    lone = _parsed([_ev("model_response", "-> 0001_model_response.txt")])
+    assert find_activity(lone).last_call is None
+    assert find_activity(lone).time_unknown is False
+
+
+def _manifest_pair(call_ts, result_ts="2026-11-21T09:00:06Z"):
+    return TimelineAction(
+        key="a0",
+        call=ActionMember(
+            path="c.json",
+            kind="tool_call",
+            role="call",
+            timestamp_text=call_ts,
+        ),
+        result=ActionMember(
+            path="r.json",
+            kind="tool_result",
+            role="result",
+            timestamp_text=result_ts,
+        ),
+        paired_exact=True,
+        timestamp_text=call_ts or result_ts,
+    )
+
+
+def test_find_manifest_activity_marks_undated_last_call_time_unknown():
+    dated = find_manifest_activity((_manifest_pair("2026-11-21T09:00:05Z"),))
+    assert dated.last_call is not None and dated.time_unknown is False
+    undated = find_manifest_activity((_manifest_pair(""),))
+    assert undated.last_call is not None and undated.time_unknown is True
+    mixed = find_manifest_activity(
+        (_manifest_pair("", result_ts="2026-11-21T09:00:06Z"),)
+    )
+    assert mixed.time_unknown is True and mixed.last_call is not None
+    output_only = TimelineAction(
+        key="a0",
+        output=ActionMember(
+            path="m.json",
+            kind="model_output",
+            role="output",
+            timestamp_text="",
+        ),
+    )
+    assert find_manifest_activity((output_only,)).time_unknown is False
+    assert find_manifest_activity(()).state == "empty"
+
+
+def test_activity_drawer_names_unknown_last_call_time():
+    undated = [
+        _cline(
+            "native.tool_call", "Bash [main] -> 0001_tool_call.json", at=""
+        ),
+        _cline(
+            "native.tool_result", "Bash [main] -> 0002_tool_result.json", at=""
+        ),
+        _cline(
+            "native.model_response",
+            "-> 0003_model_response.txt (chars=3)",
+            at="",
+        ),
+    ]
+    client, _, _ = make_activity_client(undated, _tool_files())
+    assert "Last call time is unknown." in client.get(
+        "/instances/work/activity"
+    ).text
+    dated, _, _ = make_activity_client(_tool_lines(), _tool_files())
+    assert "Last call time is unknown." not in dated.get(
+        "/instances/work/activity"
+    ).text
+
+
+# --- action-mode cache: app-scoped -------------------------------------------
+
+
+def test_action_mode_cache_refreshes_and_evicts_oldest_first():
+    cache = ActionModeCache(limit=2)
+    assert cache.known("work", "#42/1") is None
+    cache.remember("work", "#42/1", False)
+    assert cache.known("work", "#42/1") is False
+    cache.remember("work", "#42/1", True)
+    assert cache.known("work", "#42/1") is True
+    cache.remember("work", "#43/1", True)
+    cache.remember("work", "#44/1", True)
+    assert cache.known("work", "#42/1") is None
+    assert cache.known("work", "#44/1") is True
+
+
+def test_action_mode_cache_is_scoped_to_one_app():
+    def _app():
+        return create_app(
+            state=FleetState(),
+            settings=Settings(poll_interval=5.0),
+            gateway=FakeGateway([]),
+            start_poller=False,
+        )
+
+    first, second = _app(), _app()
+    assert first.state.action_mode_cache is not second.state.action_mode_cache
+    first.state.action_mode_cache.remember("work", "#42/1", True)
+    assert second.state.action_mode_cache.known("work", "#42/1") is None
+    assert first.state.action_mode_cache.known("work", "#42/1") is True

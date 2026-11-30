@@ -54,7 +54,7 @@ class Activity:
     last_result: LogEvent | None = None
     last_message: LogEvent | None = None
     #: True when the selected complete call carries no parseable call
-    #: timestamp: both paths render the "Last call time is unknown" note.
+    #: timestamp: the widget renders the "Last call time is unknown" note.
     time_unknown: bool = False
 
 

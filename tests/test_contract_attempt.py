@@ -30,18 +30,22 @@ from agent_dashboard.attempt_log import LOG_PAGE_SIZE, filter_events, paginate
 from agent_dashboard.collector import run_cycle
 from agent_dashboard.config import Settings
 from agent_dashboard.contract_actions import (
+    ActionMember,
+    TimelineAction,
     TIMELINE_PAGE_SIZE,
     build_heuristic_actions,
     build_id_actions,
     manifest_has_action_fields,
     merge_timeline,
 )
+from agent_dashboard.contract_activity import read_archive_events
 from agent_dashboard.contract_attempt import (
     ARTIFACT_PREVIEW_CAP,
     ATTEMPT_ID_MAX_LENGTH,
     CHANGING_MESSAGE,
     ContractArchiveEvent,
     ContractManifestEntry,
+    LINK_FIELD_NAMES,
     extract_export_member,
     parse_contract_attempt_export,
     parse_contract_attempts_show,
@@ -1818,6 +1822,211 @@ def test_core_manifest_failure_rejects_the_manifest():
     )
     body = client.get("/instances/web-1/attempt/%2343%2F1").text
     assert "Attempt manifest not recognised" in body
+
+
+# --- complete-manifest download: raw members, verbatim ------------------------
+
+
+def _raw_show_with_unknown_and_quarantined() -> tuple[list[dict], ControlExec]:
+    """A sealed 1.2 show: one unknown field, one quarantined link field."""
+    payload = json.loads(_pinned_tool_calls_stdout())
+    manifest = payload["result"]["manifest"]
+    call = next(
+        entry
+        for entry in manifest
+        if entry["path"] == "artifacts/0001_tool_call.json"
+    )
+    call["future_note"] = "kept verbatim"
+    result = next(
+        entry
+        for entry in manifest
+        if entry["path"] == "artifacts/0002_tool_result.json"
+    )
+    result["call_id"] = 42  # malformed: quarantined, original kept for download
+    return manifest, ControlExec(
+        stdout=json.dumps(payload).encode(), stderr=b"", returncode=0
+    )
+
+
+def test_manifest_download_serves_raw_members_verbatim():
+    manifest, show = _raw_show_with_unknown_and_quarantined()
+    client, _ = make_attempt_client("#43/1", show=show)
+    response = client.get("/instances/web-1/attempt/%2343%2F1/manifest")
+    assert response.status_code == 200
+    assert response.headers["content-disposition"].startswith("attachment;")
+    assert response.headers["content-type"] == "application/json"
+    doc = json.loads(response.content)
+    assert doc["attempt_id"] == "#43/1"
+    assert doc["sealed"] is True
+    assert doc["files"] == manifest
+    call = next(
+        entry
+        for entry in doc["files"]
+        if entry["path"] == "artifacts/0001_tool_call.json"
+    )
+    assert call["future_note"] == "kept verbatim"
+    result = next(
+        entry
+        for entry in doc["files"]
+        if entry["path"] == "artifacts/0002_tool_result.json"
+    )
+    assert result["call_id"] == 42
+    # The parsed model quarantines the malformed link field instead.
+    parsed = parse_contract_attempts_show(show.stdout, 0, attempt_id="#43/1")
+    assert parsed.ok and parsed.manifest_warnings
+    parsed_result = next(
+        entry
+        for entry in parsed.manifest
+        if entry.path == "artifacts/0002_tool_result.json"
+    )
+    assert parsed_result.call_id is None
+    assert list(parsed.raw_manifest) == manifest
+
+
+def test_manifest_download_guards_answer_before_any_show_exec():
+    client, gateway = make_attempt_client()
+    response = client.get("/instances/gone/attempt/%2343%2F1/manifest")
+    assert response.status_code == 404
+    assert "Unknown Managed instance" in response.text
+    response = client.get("/instances/web-1/attempt/-x/manifest")
+    assert response.status_code == 404
+    assert "Invalid attempt ID" in response.text
+    response = client.get("/instances/web-1/attempt/%2343%2F1/manifest")
+    assert response.status_code == 404
+    assert "did not list it" in response.text
+    assert gateway.contract_show_calls == []
+
+
+def test_transcript_fragment_unknown_instance_stays_200():
+    client, gateway = make_attempt_client()
+    response = client.get(
+        "/instances/gone/attempt/%2343%2F1/transcript?file=0001_tool_call.json"
+    )
+    assert response.status_code == 200
+    assert "Unknown Managed instance" in response.text
+    assert gateway.contract_show_calls == []
+
+
+def test_contract_timeline_shows_level_column_for_events_and_actions():
+    client, _ = _pinned_page()
+    body = client.get("/instances/web-1/attempt/%2343%2F1").text
+    assert "<tr><th>#</th><th>Time</th><th>Level</th><th>Kind</th><th>Detail</th></tr>" in body
+    # Event rows carry their level badge; action rows read INFO.
+    assert '<span class="ev-level lvl-info">info</span>' in body
+    assert body.count('<span class="ev-level lvl-INFO">INFO</span>') == 5
+
+
+def test_timeline_pages_actions_when_events_fail():
+    pair_count = 250
+    payload = _big_show(pair_count, 0)
+    show = ControlExec(
+        stdout=json.dumps(payload).encode(), stderr=b"", returncode=0
+    )
+    client, _ = make_attempt_client(
+        "#43/1",
+        show=show,
+        export=ControlExec(stdout=b"not a tar", stderr=b"", returncode=1),
+    )
+    first = client.get("/instances/web-1/attempt/%2343%2F1").text
+    assert "Attempt export for" in first and "failed" in first
+    assert f"page 1/2, {pair_count} rows, 0 events" in first
+    second = client.get("/instances/web-1/attempt/%2343%2F1?page=2").text
+    assert f"page 2/2, {pair_count} rows, 0 events" in second
+
+
+def test_manifest_action_detection_covers_every_link_field():
+    base = {
+        "kind": "tool_call",
+        "path": "a.json",
+        "size": 1,
+        "media_type": "application/json",
+        "sha256": "ab" * 32,
+        "size_text": "1 B",
+    }
+    assert LINK_FIELD_NAMES == ("at", "call_id", "tool", "origin", "conversation")
+    assert manifest_has_action_fields(()) is False
+    assert manifest_has_action_fields((ContractManifestEntry(**base),)) is False
+    for field in LINK_FIELD_NAMES:
+        entry = ContractManifestEntry(**{**base, field: "x"})
+        assert manifest_has_action_fields((entry,)) is True
+
+
+def _id_action(key, *, call_tool="", result_tool="", call_ts="", result_ts=""):
+    return TimelineAction(
+        key=key,
+        call=ActionMember(
+            path="c.json",
+            kind="tool_call",
+            role="call",
+            tool=call_tool,
+            timestamp_text=call_ts,
+        )
+        if call_tool or call_ts
+        else None,
+        result=ActionMember(
+            path="r.json",
+            kind="tool_result",
+            role="result",
+            tool=result_tool,
+            timestamp_text=result_ts,
+        )
+        if result_tool or result_ts
+        else None,
+        paired_exact=True,
+    )
+
+
+def test_action_builders_number_rows_in_order():
+    show = parse_contract_attempts_show(
+        _pinned_tool_calls_stdout(), 0, attempt_id="#43/1"
+    )
+    actions, _referenced = build_id_actions(show.manifest)
+    # Two exact pairs, two model outputs, one lone call, manifest order kept.
+    assert [action.key for action in actions] == ["a0", "a1", "a2", "a3", "a4"]
+    assert [action.timestamp_text for action in actions] == sorted(
+        action.timestamp_text for action in actions
+    )
+    lines = (
+        b'{"at": "2026-11-21T09:00:00Z", "level": "info", '
+        b'"event": "native.tool_call", "text": "Bash [main] -> 0001_tool_call.json"}\n'
+        b'{"at": "2026-11-21T09:00:09Z", "level": "info", '
+        b'"event": "native.tool_result", "text": "Bash [main] -> 0002_tool_result.json"}\n'
+    )
+    rows = read_archive_events(lines)
+    heuristic, _ = build_heuristic_actions(rows, None, source="transcript")
+    assert [action.key for action in heuristic] == ["a0"]
+    assert heuristic[0].heuristic is True
+
+
+def test_action_member_text_prefers_call_over_result():
+    action = _id_action("a0", call_tool="Grep", result_tool="Bash")
+    assert action.tool_text == "Grep"
+    lone = _id_action("a1", result_tool="Bash")
+    assert lone.tool_text == "Bash"
+    assert TimelineAction(key="a2").tool_text == ""
+    assert TimelineAction(key="a3").conversation_text == ""
+    assert TimelineAction(key="a4").origin_text == ""
+
+
+def test_action_matches_searches_every_member_field():
+    action = TimelineAction(
+        key="a0",
+        call=ActionMember(
+            path="artifacts/0001_tool_call.json",
+            kind="tool_call",
+            role="call",
+            tool="Read",
+            conversation="Main",
+            origin="subagent-1",
+        ),
+    )
+    assert action.matches("read")
+    assert action.matches("MAIN")
+    assert action.matches("SubAgent")
+    assert action.matches("tool_call")
+    assert action.matches("0001_tool_call")
+    assert not action.matches("bash")
+    assert TimelineAction(key="a1").matches("anything") is False
 
 
 # --- dependency: the contract library stays on the 1.2 pin -------------------
