@@ -30,9 +30,9 @@ from agent_dashboard.attempt_log import LOG_PAGE_SIZE, filter_events, paginate
 from agent_dashboard.collector import run_cycle
 from agent_dashboard.config import Settings
 from agent_dashboard.contract_actions import (
+    TIMELINE_PAGE_SIZE,
     ActionMember,
     TimelineAction,
-    TIMELINE_PAGE_SIZE,
     build_heuristic_actions,
     build_id_actions,
     manifest_has_action_fields,
@@ -43,9 +43,9 @@ from agent_dashboard.contract_attempt import (
     ARTIFACT_PREVIEW_CAP,
     ATTEMPT_ID_MAX_LENGTH,
     CHANGING_MESSAGE,
+    LINK_FIELD_NAMES,
     ContractArchiveEvent,
     ContractManifestEntry,
-    LINK_FIELD_NAMES,
     extract_export_member,
     parse_contract_attempt_export,
     parse_contract_attempts_show,

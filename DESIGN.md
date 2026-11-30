@@ -131,7 +131,9 @@ only as history in the drawer's Last halt section.
 The contract Attempt page renders one merged timeline: Contract Events plus tool-call / model-output artifact actions
 ordered by time (events before actions at a tie, undated rows last in source
 order), server-paged at 200 rows with the shared level, event and text
-filters. Each action row shows the tool, conversation and origin tags when
+filters. Rows render under `#/Time/Level/Kind/Detail`: event rows carry
+their level badge (plain text for unknown levels) and action rows carry an
+`INFO` badge, matching the level filter's action-is-`INFO` semantics. Each action row shows the tool, conversation and origin tags when
 supplied, and an "open" action; call and result open together in slots under
 the row. Exact `call_id` pairs carry no pairing note; heuristic fallback
 pairs (`paired by order`) do. The archive manifest sits below the timeline
