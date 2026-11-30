@@ -1,9 +1,10 @@
 """Instance drawer Activity widget: what the agent is doing right now.
 
 Reads the active attempt's Attempt log event stream and derives two views:
-``Now`` (the tool call running after the latest ``model_response``, or the
-model working otherwise) and ``Last call`` (the latest paired call and its
-response, side by side).
+``Now`` (the tool call running after the latest ``model_response``; the
+agent's own step when the model is not running, i.e. before model execution
+starts or after it finishes; the model working otherwise) and ``Last call``
+(the latest paired call and its response, side by side).
 
 Pairing runs within one model turn: the stream is split at
 ``model_response`` and each turn pairs FIFO per ``(tool, thread)`` (see
@@ -25,6 +26,16 @@ from typing import Any
 
 from .attempt_log import LogEvent, pair_tool_calls
 
+#: Native events that open a model execution window (a stream may hold
+#: several: a re-dispatch opens a new one).
+MODEL_START_EVENTS = frozenset({"model_dispatch_starting", "model_execution_started"})
+
+#: Native events that close a model execution window.
+MODEL_END_EVENTS = frozenset({"model_execution_finished"})
+
+#: Prefix the contract path puts on native engine event names.
+NATIVE_PREFIX = "native."
+
 #: Lines/chars kept of one Evidence file preview; the widget has a fixed
 #: height with inner scrolling, so previews stay short.
 PREVIEW_LINES = 14
@@ -33,9 +44,10 @@ PREVIEW_CHARS = 1500
 
 @dataclass(frozen=True)
 class Activity:
-    """Derived widget state: ``state`` is ``tool``, ``model`` or ``empty``."""
+    """Derived widget state: ``state`` is ``tool``, ``step``, ``model`` or
+    ``empty``; for ``step`` the ``since`` event is the agent's latest step."""
 
-    state: str  # "tool" | "model" | "empty"
+    state: str  # "tool" | "step" | "model" | "empty"
     current: tuple[LogEvent, ...] = ()
     since: LogEvent | None = None
     last_call: LogEvent | None = None
@@ -68,13 +80,49 @@ def turn_pairs(events: tuple[LogEvent, ...]) -> dict[int, int]:
     return pairs
 
 
+def event_name(ev: LogEvent) -> str:
+    """The native event name, without the contract path's ``native.`` prefix."""
+    name = ev.event
+    return name[len(NATIVE_PREFIX) :] if name.startswith(NATIVE_PREFIX) else name
+
+
+def step_label(ev: LogEvent) -> str:
+    """A step event's name as words: ``final_check_started`` reads
+    ``Final check started``."""
+    words = event_name(ev).replace("_", " ").replace(".", " ").strip()
+    return words[:1].upper() + words[1:] if words else "Agent step"
+
+
+def outside_model(rows: tuple[LogEvent, ...]) -> bool:
+    """Whether the stream says the model is not running right now.
+
+    True after the latest model execution closed (a finish marker after the
+    latest start marker; the start may have fallen out of a tail read), and
+    before any model execution began (no marker and no Evidence yet). A
+    stream with neither marker but with Evidence keeps reading as the model
+    working, as do streams from backends that emit no markers at all.
+    """
+    start = end = 0
+    for ev in rows:
+        name = event_name(ev)
+        if name in MODEL_START_EVENTS:
+            start = ev.seq
+        elif name in MODEL_END_EVENTS:
+            end = ev.seq
+    if end:
+        return end > start
+    return start == 0 and not any(ev.evidence is not None for ev in rows)
+
+
 def find_activity(events: tuple[LogEvent, ...]) -> Activity:
     """Derive the widget state from the full ordered event stream.
 
     The current call is a ``tool_call`` with Evidence after the latest
-    ``model_response`` that has no paired result in its own turn; otherwise
-    the model is working (timed from the last event). The last call is the
-    latest paired call with Evidence. Never raises.
+    ``model_response`` that has no paired result in its own turn. Otherwise,
+    outside a model execution window (see :func:`outside_model`) the latest
+    event is the agent's current step; inside one the model is working
+    (timed from the last event). The last call is the latest paired call
+    with Evidence. Never raises.
     """
     try:
         rows = tuple(events)
@@ -118,6 +166,8 @@ def find_activity(events: tuple[LogEvent, ...]) -> Activity:
     )
     if current:
         return Activity("tool", current, current[0], last_call, last_result, last_message)
+    if outside_model(rows):
+        return Activity("step", (), rows[-1], last_call, last_result)
     return Activity("model", (), rows[-1], last_call, last_result, last_message)
 
 

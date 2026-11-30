@@ -1512,7 +1512,8 @@ details.activity > summary .activity-sum { color: var(--muted); font-size: 0.85r
 }
 .activity-label { font-weight: 700; text-transform: uppercase; font-size: 0.72rem; letter-spacing: 0.04em; color: var(--muted); }
 /* "Now" and "Last call" are light cards; the left edge says what is
-   running (accent: a tool, purple: the model, grey: nothing yet) and the
+   running (accent: a tool, purple: the model, blue: an agent step outside
+   the model, grey: nothing yet) and the
    label names it, so the state never rests on colour alone. */
 .activity-now, .activity-last {
   border: 1px solid var(--line);
@@ -1524,6 +1525,7 @@ details.activity > summary .activity-sum { color: var(--muted); font-size: 0.85r
 .activity-now { margin-bottom: 0.6rem; border-left: 3px solid var(--off-ink); }
 .activity-now-tool { border-left-color: var(--accent); background: var(--hover); }
 .activity-now-model { border-left-color: var(--oc-other); }
+.activity-now-step { border-left-color: var(--info-ink); }
 .activity-pulse {
   display: none;
   width: 0.5rem;
@@ -1532,11 +1534,12 @@ details.activity > summary .activity-sum { color: var(--muted); font-size: 0.85r
   background: var(--accent);
   margin-right: 0.35rem;
 }
-.activity-now-tool .activity-pulse, .activity-now-model .activity-pulse {
+.activity-now-tool .activity-pulse, .activity-now-model .activity-pulse, .activity-now-step .activity-pulse {
   display: inline-block;
   animation: activity-pulse 1.4s ease-in-out infinite;
 }
 .activity-now-model .activity-pulse { background: var(--oc-other); }
+.activity-now-step .activity-pulse { background: var(--info-ink); }
 @keyframes activity-pulse { 50% { opacity: 0.25; } }
 @media (prefers-reduced-motion: reduce) { .activity-pulse { animation: none !important; } }
 .activity-now-top { display: flex; gap: 0.5rem; align-items: baseline; }
