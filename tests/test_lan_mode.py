@@ -7,14 +7,15 @@ the ADR 0008 migration): ``--lan-mode on`` serves with the sign-in gate.
 from __future__ import annotations
 
 import asyncio
+import copy
 import ipaddress
 import json
 import time
 
 import pytest
+from agent_operator_contract import documents
 from fake_gateway import FakeGateway
 from fastapi.testclient import TestClient
-from test_web import fresh_snapshot, load_snapshot
 
 from agent_dashboard import cli as cli_module
 from agent_dashboard.app import create_app
@@ -29,8 +30,45 @@ from agent_dashboard.config import (
 )
 from agent_dashboard.control import compute_control_mode
 from agent_dashboard.fleet import FleetState
-from agent_dashboard.gateway import ManagedInstance
+from agent_dashboard.gateway import CONTRACT_PATH, ManagedInstance
 from agent_dashboard.request_checks import client_address, is_origin_allowed
+
+
+def _result(name):
+    """The ``result`` of a pinned package ``status`` fixture."""
+    return json.loads(documents.load_fixture(name)["stdout"])["result"]
+
+
+def _contract_instance(name="work", cid="abc000", state="running"):
+    return ManagedInstance(
+        name,
+        cid,
+        state,
+        path=CONTRACT_PATH,
+        instance=name,
+        exec_user="agent",
+        backend="coding-agent",
+    )
+
+
+def _ok_envelope(request_id):
+    """An accepted contract mutation reply for ``request_id``."""
+    return json.dumps(
+        {
+            "contract": "1.0",
+            "ok": True,
+            "result": {
+                "replayed": False,
+                "command": {
+                    "request_id": request_id,
+                    "sequence": 8,
+                    "acknowledgement": "accepted",
+                    "detail": "ok",
+                    "repository": "example-owner/example-repo",
+                },
+            },
+        }
+    ).encode()
 
 LAN_ENV_VARS = (
     "AGENT_DASHBOARD_LAN_MODE",
@@ -651,12 +689,8 @@ def make_origin_client():
     now = time.time()
     state = FleetState()
     cids = {"work": "abc000"}
-    gateway = FakeGateway(
-        [ManagedInstance("work", "abc000", "running")]
-    )
-    gateway.set_snapshot(
-        "abc000", fresh_snapshot(load_snapshot("snapshot-attempt-in-progress.json"), now)
-    )
+    gateway = FakeGateway([_contract_instance()])
+    gateway.set_contract_snapshot("abc000", copy.deepcopy(_result("status-idle")))
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
     app = create_app(
         state=state,
@@ -679,7 +713,7 @@ def test_control_routes_accept_https_origin():
         client, {"Origin": "https://localhost", "HX-Request": "true"}
     )
     assert response.status_code == 200
-    assert gateway.control_calls == []
+    assert gateway.contract_mutation_calls == []
 
 
 def test_control_routes_accept_https_origin_explicit_port():
@@ -694,7 +728,7 @@ def test_control_routes_accept_explicit_default_port():
         client, {"Origin": "http://localhost:80", "HX-Request": "true"}
     )
     assert response.status_code == 200
-    assert gateway.control_calls == []
+    assert gateway.contract_mutation_calls == []
 
 
 @pytest.mark.parametrize(
@@ -706,7 +740,7 @@ def test_control_refused_origin_writes_one_auth_line(origin, capsys):
     response = review_post(client, {"Origin": origin, "HX-Request": "true"})
     assert response.status_code == 403
     assert "missing or mismatched Origin header" in response.text
-    assert gateway.control_calls == []
+    assert gateway.contract_mutation_calls == []
     lines = [
         line for line in capsys.readouterr().out.splitlines() if line.startswith("auth ")
     ]
@@ -732,16 +766,14 @@ def test_control_missing_origin_writes_auth_line(capsys):
     payload = json.loads(lines[0].removeprefix("auth "))
     assert payload["event"] == "origin_refused"
     assert payload["origin"] == ""
-    assert gateway.control_calls == []
+    assert gateway.contract_mutation_calls == []
 
 
 def test_control_ipv6_origin_accepted():
     now = time.time()
     state = FleetState()
-    gateway = FakeGateway([ManagedInstance("work", "abc000", "running")])
-    gateway.set_snapshot(
-        "abc000", fresh_snapshot(load_snapshot("snapshot-attempt-in-progress.json"), now)
-    )
+    gateway = FakeGateway([_contract_instance()])
+    gateway.set_contract_snapshot("abc000", copy.deepcopy(_result("status-idle")))
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
     app = create_app(
         state=state,
@@ -759,7 +791,7 @@ def test_control_ipv6_origin_accepted():
         },
     )
     assert response.status_code == 200
-    assert gateway.control_calls == []
+    assert gateway.contract_mutation_calls == []
 
 
 def test_control_forwarded_headers_never_read():
@@ -775,7 +807,7 @@ def test_control_forwarded_headers_never_read():
         },
     )
     assert response.status_code == 200
-    assert gateway.control_calls == []
+    assert gateway.contract_mutation_calls == []
     # And they cannot rescue a bad Origin either.
     bad = review_post(
         client,
@@ -801,7 +833,7 @@ def test_control_fetch_site_refusal_writes_no_auth_line(capsys):
     )
     assert response.status_code == 403
     assert "Sec-Fetch-Site" in response.text
-    assert gateway.control_calls == []
+    assert gateway.contract_mutation_calls == []
     lines = [
         line for line in capsys.readouterr().out.splitlines() if line.startswith("auth ")
     ]
@@ -839,7 +871,7 @@ def test_submit_refused_origin_writes_auth_line(capsys):
     payload = json.loads(lines[0].removeprefix("auth "))
     assert payload["event"] == "origin_refused"
     assert payload["path"] == "/instances/work/control/submit"
-    assert gateway.control_calls == []
+    assert gateway.contract_mutation_calls == []
 
 
 def test_status_refused_origin_writes_auth_line(capsys):
@@ -1035,29 +1067,19 @@ def test_lan_mode_end_to_end_through_cli(monkeypatch, tmp_path, capsys):
     from fake_gateway import FakeGateway
     from fastapi.testclient import TestClient
     from test_passwords import CheapHasher
-    from test_web import fresh_snapshot, load_snapshot
 
     from agent_dashboard.collector import run_cycle
     from agent_dashboard.control_audit import audit_path
-    from agent_dashboard.gateway import ManagedInstance
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setenv("AGENT_DASHBOARD_ALLOWED_HOSTS", "example.test")
     monkeypatch.delenv("AGENT_DASHBOARD_DISABLE_HOST_GUARD", raising=False)
 
     now = time.time()
-    fake = FakeGateway([ManagedInstance("work", "abc000", "running")])
-    fake.set_snapshot(
-        "abc000", fresh_snapshot(load_snapshot("snapshot-attempt-in-progress.json"), now)
-    )
-    fake.set_control(
-        "abc000",
-        (
-            b"repository: example-owner/example-repo\nrequest_id: dash-0123456789abcdef\n"
-            b"sequence: 8\nacknowledgement: accepted\neffect: ok\n"
-        ),
-        b"",
-        0,
+    fake = FakeGateway([_contract_instance()])
+    fake.set_contract_snapshot("abc000", copy.deepcopy(_result("status-idle")))
+    fake.set_contract_mutation(
+        "abc000", _ok_envelope("dash-0123456789abcdef")
     )
 
     import agent_dashboard.app as app_module

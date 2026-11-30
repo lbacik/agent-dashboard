@@ -5,7 +5,10 @@ from __future__ import annotations
 import time
 from datetime import UTC, datetime, timedelta
 
-from agent_dashboard.history import HISTORY_LAYOUT, AttemptSummary
+from agent_dashboard.contract_history import (
+    ContractAttempt,
+    ContractHistoryResult,
+)
 from agent_dashboard.range_stats import (
     COOKIE_NAME,
     DEFAULT_PRESET,
@@ -24,16 +27,23 @@ def _started(days_ago: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - days_ago * 86400))
 
 
-def _summary(issue: int, days_ago: float | None, outcome="complete") -> AttemptSummary:
+def _summary(
+    issue: int, days_ago: float | None, outcome="complete"
+) -> ContractAttempt:
     started = _started(days_ago) if days_ago is not None else "n/a"
     ts = NOW - days_ago * 86400 if days_ago is not None else None
-    return AttemptSummary(issue=issue, started_at=started, started_ts=ts, outcome_text=outcome)
+    return ContractAttempt(
+        attempt_id=f"attempt-{issue}",
+        issue=issue,
+        started_at=started,
+        started_ts=ts,
+        outcome_label=outcome,
+        outcome_text=outcome,
+    )
 
 
-def _result(*rows: AttemptSummary):
-    from agent_dashboard.history import HistoryResult
-
-    return HistoryResult(ok=True, summaries=tuple(rows), total=len(rows))
+def _result(*rows: ContractAttempt):
+    return ContractHistoryResult(ok=True, summaries=tuple(rows), total=len(rows))
 
 
 # --- parsing ---------------------------------------------------------------
@@ -227,5 +237,11 @@ def test_day_strip_ignores_undated_and_old_attempts():
     assert all(d.total == 0 for d in strip)
 
 
-def test_history_layout_constant_still_importable():
-    assert HISTORY_LAYOUT == "attempt-logs/v1"
+def test_range_stats_use_contract_attempts_only():
+    # The legacy attempt-logs/v1 layout is retired (ADR 0018): the drawer's
+    # range model now cuts ContractHistoryResult directly.
+    from agent_dashboard import contract_history
+
+    assert not hasattr(contract_history, "HISTORY_LAYOUT")
+    result = _result(_summary(1, 0.5))
+    assert isinstance(result, ContractHistoryResult)
