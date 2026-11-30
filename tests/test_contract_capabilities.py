@@ -34,7 +34,6 @@ from agent_dashboard.gateway import (
     argv_contract_exec,
     argv_contract_mutation,
     validate_contract_n,
-    validate_control_n,
 )
 
 
@@ -238,19 +237,13 @@ def test_contract_availability_unit_maps_capabilities_to_actions():
 # --- stop --after range: 1-999 on the contract path ----------------------------
 
 
-def test_stop_after_accepts_contract_range_and_legacy_keeps_99():
+def test_stop_after_accepts_contract_range():
     assert validate_contract_n("1") == 1
     assert validate_contract_n("999") == 999
     assert validate_contract_n(999) == 999
     for bad in ("0", "00", "01", "1000", "", " 12", "-1", "abc"):
         with pytest.raises(ValueError):
             validate_contract_n(bad)
-    # The legacy path keeps 1-99.
-    assert validate_control_n("99") == 99
-    with pytest.raises(ValueError):
-        validate_control_n("100")
-    with pytest.raises(ValueError):
-        validate_control_n("999")
 
 
 def test_review_stop_after_boundary_values():
