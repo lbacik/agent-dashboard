@@ -268,10 +268,10 @@ def test_stopped_halted_row_shows_halt_and_needs_operator():
     assert row.contract.last_finished is not None
     assert row.contract.last_finished.issue_number == 41
     assert row.contract.intake_state == "open"
-    # No Control console on a stopped contract instance.
-    assert row.control_raw_missing is True
-    assert row.control_raw is None
-    assert row.control_chips == ()
+    # No Control console on a stopped contract instance (covered over HTTP by
+    # test_no_control_console_on_a_stopped_contract_instance): the row
+    # carries no live Control view model, only the halt/last-finished
+    # contract detail asserted above.
 
 
 def test_stopped_idle_row_is_offline_without_halt():

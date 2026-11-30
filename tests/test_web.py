@@ -416,11 +416,20 @@ def test_rows_are_ordered_by_attention_rank():
 
 def test_stale_control_cells_are_marked():
     now = time.time()
-    stale = _result("status-active")
-    client, _, _ = make_fleet_client({"work": stale})
-    body = client.get("/").text
-    # The November fixture's sections are old against the wall clock, so the
-    # headline names the oldest stale section.
+    # The November fixture is stale against the wall clock, so it must reach
+    # the gateway without the clock-stamping make_fleet_client applies.
+    stale_state = FleetState()
+    stale_gateway = FakeGateway([_contract_instance("work", "aaa111")])
+    stale_gateway.set_contract_snapshot("aaa111", _result("status-active"))
+    asyncio.run(run_cycle(stale_state, stale_gateway, max_concurrent_execs=4, now=now))
+    stale_app = create_app(
+        state=stale_state,
+        settings=Settings(poll_interval=5.0),
+        gateway=stale_gateway,
+        start_poller=False,
+    )
+    body = TestClient(stale_app, base_url="http://localhost").get("/").text
+    # The headline names the oldest stale section.
     assert "(data stale since" in body
     assert "Working on #42" in body
 

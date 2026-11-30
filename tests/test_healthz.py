@@ -159,11 +159,11 @@ def test_healthz_makes_no_gateway_call(tmp_path, monkeypatch):
     plain_app, plain_gateway = make_plain_app()
     TestClient(plain_app, base_url="http://localhost").get("/healthz")
     assert plain_gateway.list_calls == 0
-    assert plain_gateway.telemetry_calls == []
+    assert plain_gateway.contract_calls == []
     lan_app, lan_gateway = make_lan_app(tmp_path, monkeypatch)
     TestClient(lan_app, base_url="http://localhost").get("/healthz")
     assert lan_gateway.list_calls == 0
-    assert lan_gateway.telemetry_calls == []
+    assert lan_gateway.contract_calls == []
 
 
 def test_healthz_writes_no_audit_entry_and_no_auth_line(tmp_path, monkeypatch, capsys):

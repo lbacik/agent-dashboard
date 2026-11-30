@@ -9,61 +9,99 @@ static asset (re-applied after `htmx:afterSwap`, no browser storage).
 """
 
 import asyncio
+import copy
+import json
 import re
 import time
 
 from fake_gateway import FakeGateway
 from fastapi.testclient import TestClient
-from test_web import fresh_snapshot, load_snapshot, make_client
+from test_web import make_client
 
 from agent_dashboard.app import create_app
 from agent_dashboard.collector import run_cycle
 from agent_dashboard.config import Settings
 from agent_dashboard.fleet import FleetState
-from agent_dashboard.gateway import ManagedInstance
+from agent_dashboard.gateway import (
+    CONTRACT_PATH,
+    GatewayError,
+    ManagedInstance,
+)
+
+
+def _result(name: str) -> dict:
+    """The ``result`` of a pinned package ``status`` fixture."""
+    from agent_operator_contract import documents
+
+    return json.loads(documents.load_fixture(name)["stdout"])["result"]
+
+
+def _fresh_result(result: dict, now: float) -> dict:
+    """Stamp a result's clocks at `now` so section staleness stays fresh."""
+    result = copy.deepcopy(result)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    result["generated_at"] = stamp
+    for section in ("instance", "intake"):
+        part = result.get(section)
+        if isinstance(part, dict):
+            part["observed_at"] = stamp
+    current = result.get("current_attempt")
+    if isinstance(current, dict) and "observed_at" in current:
+        current["observed_at"] = stamp
+    return result
+
+
+def _contract_instance(name: str, cid: str, state: str = "running") -> ManagedInstance:
+    return ManagedInstance(
+        name,
+        cid,
+        state,
+        path=CONTRACT_PATH,
+        instance=name,
+        exec_user="agent",
+        backend="coding-agent",
+    )
 
 
 def make_matrix_client(now=None):
     """A fixture fleet mixing alert/warning, active, idle and stopped rows.
 
-    unreach (rank 0, unreachable), rechold (rank 1), errs (rank 2,
-    consecutive errors), hand (rank 3, handoff in progress), work (rank 5,
-    active attempt), idle (rank 6) and down (stopped, rank 7). So online=6,
-    alerts=4 (ranks 0-4: hand's soft-crossed handoff counts once), working=3
-    (errs, hand and work carry an active attempt) and offline=1.
+    down (stopped, rank 7 offline), unreach (rank 0, unreachable),
+    rechold (rank 1, recovering), errs (rank 0, draining needing the
+    operator), hand (rank 0, active needing the operator), work (rank 5,
+    active) and idle (rank 6, idle). So online=6, alerts=4 (ranks 0-1:
+    unreach, rechold, errs, hand), working=3 (errs, hand and work carry an
+    active/draining instance state) and offline=1.
     """
     now = time.time() if now is None else now
     state = FleetState()
     gateway = FakeGateway(
         [
-            ManagedInstance("down", "id-down", "exited"),
-            ManagedInstance("unreach", "id-unreach", "running"),
-            ManagedInstance("rechold", "id-rechold", "running"),
-            ManagedInstance("errs", "id-errs", "running"),
-            ManagedInstance("hand", "id-hand", "running"),
-            ManagedInstance("work", "id-work", "running"),
-            ManagedInstance("idle", "id-idle", "running"),
+            _contract_instance("down", "ddd444", "exited"),
+            _contract_instance("unreach", "bbb222"),
+            _contract_instance("rechold", "ccc333"),
+            _contract_instance("errs", "eee555"),
+            _contract_instance("hand", "fff111"),
+            _contract_instance("work", "aaa111"),
+            _contract_instance("idle", "fff666"),
         ]
     )
-    gateway.set_snapshot(
-        "id-rechold", fresh_snapshot(load_snapshot("snapshot-recovery-hold.json"), now)
+    gateway.set_contract_error("bbb222", GatewayError("no socket"))
+    gateway.set_contract_snapshot(
+        "ccc333", _fresh_result(_result("status-recovering"), now)
     )
-    gateway.set_snapshot(
-        "id-errs", fresh_snapshot(load_snapshot("snapshot-truncated.json"), now)
+    errs = _fresh_result(_result("status-draining"), now)
+    errs["last_finished"]["attention_required"] = True
+    gateway.set_contract_snapshot("eee555", errs)
+    hand = _fresh_result(_result("status-active"), now)
+    hand["last_finished"]["attention_required"] = True
+    gateway.set_contract_snapshot("fff111", hand)
+    gateway.set_contract_snapshot(
+        "aaa111", _fresh_result(_result("status-active"), now)
     )
-    gateway.set_snapshot(
-        "id-hand",
-        fresh_snapshot(load_snapshot("snapshot-soft-threshold-handoff.json"), now),
+    gateway.set_contract_snapshot(
+        "fff666", _fresh_result(_result("status-idle"), now)
     )
-    gateway.set_snapshot(
-        "id-work",
-        fresh_snapshot(load_snapshot("snapshot-attempt-in-progress.json"), now),
-    )
-    gateway.set_snapshot(
-        "id-idle",
-        fresh_snapshot(load_snapshot("snapshot-idle-with-last-finished.json"), now),
-    )
-    gateway.set_error_code("id-unreach", "agent_unreachable", "no socket")
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
     app = create_app(
         state=state,
@@ -76,7 +114,7 @@ def make_matrix_client(now=None):
 
 def matrix_pane(body):
     """The matrix pane alone, past the rail and its scaled-down filters."""
-    return body.partition('class="vc-matrix-pane"')[2]
+    return body.partition('class="vc-matrix-pane')[2]
 
 
 def tile_count(body, key):
@@ -124,9 +162,11 @@ def test_stopped_rows_live_in_the_single_table():
         tag = match.group(0)
         assert 'data-vc-offline="1"' in tag
         assert "hidden" in tag
-        # The stopped row keeps the drawer link and the Logs button.
+        # The stopped row keeps the drawer link but offers no Logs button;
+        # the running work row does.
         assert 'hx-get="/instances/down"' in body
-        assert 'href="/instances/down/history"' in body
+        assert 'href="/instances/down/history"' not in body
+        assert 'href="/instances/work/history"' in body
 
 
 def test_stopped_only_matrix_keeps_hidden_rows_and_message():
@@ -155,22 +195,22 @@ def test_empty_matrix_message():
 def test_each_row_carries_its_rank_tier_stripe():
     client, _, _ = make_matrix_client()
     body = client.get("/").text
-    # Alert tier (ranks 0-2): unreachable, recovery hold, consecutive errors.
-    # Warning tier (ranks 3-4): handoff in progress. Active work (rank 5 or an
-    # active attempt): work. Idle (rank 6). Offline (stopped).
+    # Alert tier (ranks 0-1: unreachable, recovery hold, operator attention).
+    # Active work (rank 5 or an active/draining state): work. Idle (rank 6).
+    # Offline (stopped). No rank 3-4 rows, so no warning stripe.
     for stripe in (
         "stripe-alert",
-        "stripe-warning",
         "stripe-working",
         "stripe-idle",
         "stripe-offline",
     ):
         assert stripe in body
+    assert "stripe-warning" not in body
     # Stripes add to the Reach pill and the headline, never replace them.
     assert "<th>Reach</th>" in body
     assert "<th>Status headline</th>" in body
     assert "pill-unreachable" in body
-    assert "Recovery hold on #981" in body
+    assert "Recovering" in body
 
 
 def test_scroll_keeper_keys_are_just_fleet_running():
