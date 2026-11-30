@@ -3,9 +3,9 @@ import copy
 import json
 import re
 import time
-from pathlib import Path
 
 import pytest
+from agent_operator_contract import documents
 from fake_gateway import FakeGateway
 from fastapi.testclient import TestClient
 
@@ -13,36 +13,63 @@ from agent_dashboard.app import ALLOWED_HOSTS, create_app, host_allowed
 from agent_dashboard.collector import run_cycle
 from agent_dashboard.config import Settings
 from agent_dashboard.fleet import FleetState
-from agent_dashboard.gateway import ManagedInstance
+from agent_dashboard.gateway import (
+    CONTRACT_PATH,
+    UNSUPPORTED_NO_CONTRACT_LABEL,
+    GatewayError,
+    ManagedInstance,
+)
 
-FIXTURES = Path(__file__).parent / "fixtures" / "contract" / "v1"
+
+def _result(name: str) -> dict:
+    """The ``result`` of a pinned package ``status`` fixture."""
+    return json.loads(documents.load_fixture(name)["stdout"])["result"]
 
 
-def load_snapshot(name: str) -> dict:
-    return json.loads((FIXTURES / name).read_bytes())
+def _reply(name: str):
+    """The pinned package fixture as ``(stdout, exit_code)``."""
+    fixture = documents.load_fixture(name)
+    return fixture["stdout"].encode("utf-8"), fixture["exit_code"]
 
 
-def fresh_snapshot(snap: dict, now: float) -> dict:
-    """Stamp a fixture's clocks at `now`: control staleness is wall-clock, so
-    the September fixtures would otherwise read as stale against today."""
-    snap = copy.deepcopy(snap)
+def _contract_instance(name: str, cid: str, state: str = "running") -> ManagedInstance:
+    return ManagedInstance(
+        name,
+        cid,
+        state,
+        path=CONTRACT_PATH,
+        instance=name,
+        exec_user="agent",
+        backend="coding-agent",
+    )
+
+
+def _fresh_result(result: dict, now: float) -> dict:
+    """Stamp a result's clocks at `now`: section staleness is wall-clock, so
+    the November fixtures would otherwise read as stale against today."""
+    result = copy.deepcopy(result)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-    snap["generated_at"] = stamp
-    control = snap.get("control")
-    if isinstance(control, dict):
-        control["control_observed_at"] = stamp
-    return snap
+    result["generated_at"] = stamp
+    for section in ("instance", "intake"):
+        part = result.get(section)
+        if isinstance(part, dict):
+            part["observed_at"] = stamp
+    current = result.get("current_attempt")
+    if isinstance(current, dict) and "observed_at" in current:
+        current["observed_at"] = stamp
+    return result
 
 
 def make_fleet_client(snapshots: dict[str, dict]):
-    """A client whose running instances report the given snapshots (one cycle)."""
+    """A client whose running instances report the given results (one cycle)."""
     now = time.time()
     state = FleetState()
+    cids = {name: f"{index + 1:06x}" for index, name in enumerate(snapshots)}
     gateway = FakeGateway(
-        [ManagedInstance(name, f"id-{name}", "running") for name in snapshots]
+        [_contract_instance(name, cids[name]) for name in snapshots]
     )
-    for name, snap in snapshots.items():
-        gateway.set_snapshot(f"id-{name}", fresh_snapshot(snap, now))
+    for name, result in snapshots.items():
+        gateway.set_contract_snapshot(cids[name], _fresh_result(result, now))
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
     app = create_app(
         state=state,
@@ -54,16 +81,28 @@ def make_fleet_client(snapshots: dict[str, dict]):
 
 
 def make_client(rows=None, error=None, **kwargs):
-    """Build a client over a state populated by discovery (no telemetry yet)."""
+    """Build a client over a state populated by discovery (no polling yet)."""
     state = FleetState()
     instances = []
-    for row in rows or []:
+    for index, row in enumerate(rows or []):
         if isinstance(row, ManagedInstance):
             instances.append(row)
         else:
             name, container_state = row
             raw = "running" if container_state == "running" else "exited"
-            instances.append(ManagedInstance(name, f"id-{name}", raw))
+            instances.append(
+                _contract_instance(name, f"a{index:05x}", raw)
+                if raw == "running"
+                else ManagedInstance(
+                    name,
+                    f"a{index:05x}",
+                    raw,
+                    path=CONTRACT_PATH,
+                    instance=name,
+                    exec_user="agent",
+                    backend="coding-agent",
+                )
+            )
     asyncio.run(state.apply_cycle(instances, {}, now=1000.0))
     if error is not None:
         asyncio.run(state.set_discovery_error(error))
@@ -78,21 +117,23 @@ def make_client(rows=None, error=None, **kwargs):
 
 
 def make_live_client(now=None):
-    """A client whose fleet ran one good telemetry cycle at `now`.
+    """A client whose fleet ran one good contract cycle at `now`.
 
-    `id-up` reports a good snapshot, `id-old` keeps the fake's default
-    (an old agent without telemetry), `id-down` is exited.
+    `aaa111` reports a good status snapshot, `bbb222` carries only the
+    legacy role label (never polled), `ccc333` is stopped.
     """
     now = time.time() if now is None else now
     state = FleetState()
     gateway = FakeGateway(
         [
-            ManagedInstance("worker-up", "id-up", "running"),
-            ManagedInstance("worker-old", "id-old", "running"),
-            ManagedInstance("worker-down", "id-down", "exited"),
+            _contract_instance("worker-up", "aaa111"),
+            ManagedInstance(
+                "worker-old", "bbb222", "running", note=UNSUPPORTED_NO_CONTRACT_LABEL
+            ),
+            _contract_instance("worker-down", "ccc333", "exited"),
         ]
     )
-    gateway.set_snapshot("id-up", {"schema_version": 1})
+    gateway.set_contract_snapshot("aaa111", _fresh_result(_result("status-active"), now))
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
     app = create_app(
         state=state,
@@ -130,12 +171,13 @@ def test_table_has_reach_and_headline_columns():
     assert "<th>Reach</th>" in body
     assert "<th>Status headline</th>" in body
     assert "live" in body
-    assert "Live: reporting telemetry" in body
+    assert "Working on #42" in body
     assert "not running" in body
     assert "Not running" in body
-    # Old agent without telemetry: unsupported with the spec sentence.
-    assert "unsupported" in body
-    assert "telemetry not supported by this agent version" in body
+    # Role-label-only row without a contract label: never polled, with the
+    # spec sentence as its headline.
+    assert "unreachable" in body
+    assert "no contract label" in body
 
 
 def test_failed_poll_keeps_snapshot_age_visible():
@@ -143,7 +185,7 @@ def test_failed_poll_keeps_snapshot_age_visible():
     # the wall clock) show a fresh age. Exact ages are pinned through
     # FleetState.snapshot(now=...) in the collector tests.
     client, state, gateway, _ = make_live_client()
-    gateway.set_error_code("id-up", "agent_unreachable", "no socket")
+    gateway.set_contract_error("aaa111", GatewayError("no socket"))
     asyncio.run(run_cycle(state, gateway, now=time.time()))
     aged = client.get("/").text
     assert "unreachable" in aged
@@ -155,12 +197,14 @@ def test_failed_poll_keeps_snapshot_age_visible():
 
 
 def test_discovery_failure_banner_with_reason():
-    client, _ = make_client([], error="docker CLI not found: install Docker")
+    client, _ = make_client([("worker-a", "running")], error="docker CLI not found")
     for path in ("/", "/fleet"):
         response = client.get(path)
         assert response.status_code == 200
         assert "Discovery failed" in response.text
         assert "docker CLI not found" in response.text
+    # All-or-nothing: the previous rows stay visible under the banner.
+    assert "worker-a" in client.get("/").text
 
 
 def test_removed_container_disappears():
@@ -173,9 +217,6 @@ def test_removed_container_disappears():
 def test_handlers_never_reach_gateway():
     class ExplodingGateway:
         async def list_instances(self):
-            raise AssertionError("request path reached the gateway")
-
-        async def telemetry(self, container_id):
             raise AssertionError("request path reached the gateway")
 
     state = FleetState()
@@ -282,8 +323,8 @@ def test_default_middleware_still_rejects_lan_host():
 def test_background_poller_runs_discovery():
     import time
 
-    gateway = FakeGateway([ManagedInstance("auto", "id", "running")])
-    gateway.set_snapshot("id", {"schema_version": 1})
+    gateway = FakeGateway([_contract_instance("auto", "aaa111")])
+    gateway.set_contract_snapshot("aaa111", _result("status-idle"))
     state = FleetState()
     app = create_app(
         state=state, settings=Settings(poll_interval=2.0), gateway=gateway, start_poller=True
@@ -308,9 +349,7 @@ def test_no_cors_headers():
 
 
 def test_fleet_table_shows_every_prototype_column():
-    client, _, _ = make_fleet_client(
-        {"work": load_snapshot("snapshot-attempt-in-progress.json")}
-    )
+    client, _, _ = make_fleet_client({"work": _result("status-active-1-1")})
     body = client.get("/").text
     for header in (
         "Instance",
@@ -326,17 +365,16 @@ def test_fleet_table_shows_every_prototype_column():
     ):
         assert f"<th>{header}</th>" in body
     assert "example-owner/example-repo" in body
-    assert "Working on #977 · model_execution" in body
-    assert "running" in body  # intake
-    assert "#977 · model_execution" in body  # attempt cell
-    assert "640,000 / 4,000,000" in body  # budget used / hard ceiling
-    assert "budget-fill" in body and "budget-tick" in body
-    assert "hatched" in body  # partly estimated budget
-    assert "148,000 (+2)" in body  # main context + running subagents
-    assert ">18 <span" in body  # turns, with its basis marker
-    assert "86%" in body  # cache hit rate
-    assert "0 / 3" in body  # consecutive errors count / max
-    assert "unavailable" not in body  # every figure is known here
+    assert "Working on #42 · run_step" in body
+    assert "open" in body  # intake
+    assert "#42 · run_step" in body  # attempt cell
+    assert "256,221 / 2,000,000" in body  # budget used / hard ceiling
+    assert "budget-fill" in body and "budget-bar" in body
+    assert "hatched" in body  # estimated budget
+    assert "98,234" in body  # main context
+    assert "90%" in body  # cache hit rate
+    assert "unavailable" in body  # turns have no figure here
+    assert "n/a" in body  # consecutive errors are never figures
 
 
 def test_rows_are_ordered_by_attention_rank():
@@ -344,31 +382,21 @@ def test_rows_are_ordered_by_attention_rank():
     state = FleetState()
     gateway = FakeGateway(
         [
-            ManagedInstance("down", "id-down", "exited"),
-            ManagedInstance("unreach", "id-unreach", "running"),
-            ManagedInstance("rechold", "id-rechold", "running"),
-            ManagedInstance("errs", "id-errs", "running"),
-            ManagedInstance("hand", "id-hand", "running"),
-            ManagedInstance("work", "id-work", "running"),
-            ManagedInstance("idle", "id-idle", "running"),
+            _contract_instance("down", "ddd444", "exited"),
+            _contract_instance("unreach", "bbb222"),
+            _contract_instance("rec", "ccc333"),
+            _contract_instance("work", "eee555"),
+            _contract_instance("idle", "fff666"),
+            _contract_instance("attn", "aaa111"),
         ]
     )
-    gateway.set_snapshot(
-        "id-rechold", fresh_snapshot(load_snapshot("snapshot-recovery-hold.json"), now)
-    )
-    gateway.set_snapshot(
-        "id-errs", fresh_snapshot(load_snapshot("snapshot-truncated.json"), now)
-    )
-    gateway.set_snapshot(
-        "id-hand", fresh_snapshot(load_snapshot("snapshot-soft-threshold-handoff.json"), now)
-    )
-    gateway.set_snapshot(
-        "id-work", fresh_snapshot(load_snapshot("snapshot-attempt-in-progress.json"), now)
-    )
-    gateway.set_snapshot(
-        "id-idle", fresh_snapshot(load_snapshot("snapshot-idle-with-last-finished.json"), now)
-    )
-    gateway.set_error_code("id-unreach", "agent_unreachable", "no socket")
+    gateway.set_contract_error("bbb222", GatewayError("no socket"))
+    gateway.set_contract_snapshot("ccc333", _fresh_result(_result("status-recovering"), now))
+    gateway.set_contract_snapshot("eee555", _fresh_result(_result("status-active"), now))
+    gateway.set_contract_snapshot("fff666", _fresh_result(_result("status-idle"), now))
+    attention = _fresh_result(_result("status-idle"), now)
+    attention["last_finished"]["attention_required"] = True
+    gateway.set_contract_snapshot("aaa111", attention)
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
     app = create_app(
         state=state,
@@ -377,23 +405,48 @@ def test_rows_are_ordered_by_attention_rank():
         start_poller=False,
     )
     body = TestClient(app, base_url="http://localhost").get("/").text
-    names = ("unreach", "rechold", "errs", "hand", "work", "idle", "down")
+    names = ("attn", "unreach", "rec", "work", "idle", "down")
     positions = [body.index(f'<div class="inst-name">{name}</div>') for name in names]
     assert positions == sorted(positions)
-    assert "Recovery hold on #981" in body
-    assert "1/3 consecutive infrastructure errors" in body
-    assert "Soft threshold crossed, handoff delivering on #981" in body
+    assert "Needs operator" in body
+    assert "Recovering" in body
+    assert "Working on #42" in body
+    assert "Idle" in body
 
 
 def test_stale_control_cells_are_marked():
     now = time.time()
-    snap = fresh_snapshot(load_snapshot("snapshot-attempt-in-progress.json"), now)
-    snap["control"]["control_observed_at"] = time.strftime(
-        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60.0)
+    stale = _result("status-active")
+    client, _, _ = make_fleet_client({"work": stale})
+    body = client.get("/").text
+    # The November fixture's sections are old against the wall clock, so the
+    # headline names the oldest stale section.
+    assert "(data stale since" in body
+    assert "Working on #42" in body
+
+    fresh_state = FleetState()
+    fresh_gateway = FakeGateway([_contract_instance("work", "aaa111")])
+    fresh_gateway.set_contract_snapshot(
+        "aaa111", _fresh_result(_result("status-active"), now)
     )
+    asyncio.run(run_cycle(fresh_state, fresh_gateway, max_concurrent_execs=4, now=now))
+    fresh_app = create_app(
+        state=fresh_state,
+        settings=Settings(poll_interval=5.0),
+        gateway=fresh_gateway,
+        start_poller=False,
+    )
+    fresh_body = TestClient(fresh_app, base_url="http://localhost").get("/").text
+    assert "(data stale since" not in fresh_body
+    assert "Working on #42" in fresh_body
+
+
+def test_contract_mismatch_row_uses_stable_fields_only():
+    now = time.time()
     state = FleetState()
-    gateway = FakeGateway([ManagedInstance("work", "id-work", "running")])
-    gateway.set_snapshot("id-work", snap)
+    gateway = FakeGateway([_contract_instance("work", "aaa111")])
+    stdout, returncode = _reply("contract-mismatch")
+    gateway.set_contract_status("aaa111", stdout, returncode)
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
     app = create_app(
         state=state,
@@ -402,19 +455,11 @@ def test_stale_control_cells_are_marked():
         start_poller=False,
     )
     body = TestClient(app, base_url="http://localhost").get("/").text
-    # Intake, attempt and consecutive-error cells carry the stale tag.
-    assert body.count("stale-tag") == 3
-
-
-def test_unsupported_schema_row_uses_stable_fields_only():
-    snap = load_snapshot("snapshot-attempt-in-progress.json")
-    snap["schema_version"] = 2
-    client, _, _ = make_fleet_client({"work": snap})
-    body = client.get("/").text
-    assert "unsupported schema v2" in body
+    assert "Contract mismatch" in body
+    assert "[1]" in body
     assert "unsupported" in body
-    assert "example-owner/example-repo" in body
-    assert "640,000" not in body  # figures beyond the stable fields stay hidden
+    assert "coding-agent" in body
+    assert "n/a" in body  # figures beyond the stable fields stay hidden
 
 
 def test_no_public_json_api():
@@ -424,32 +469,15 @@ def test_no_public_json_api():
     assert {"/", "/fleet", "/stream"} <= paths
 
 
-def _live_snapshot(now: float) -> dict:
-    """Attempt-in-progress fixture with a log-referenceable start time.
-
-    The stock fixture's ``started_at`` has no fractional seconds, so it
-    fails ``validate_attempt_ref`` and hides the Live button; stamping a
-    fractional start makes the current attempt's log link valid.
-    """
-    snap = fresh_snapshot(load_snapshot("snapshot-attempt-in-progress.json"), now)
-    snap["control"]["active_attempt"]["started_at"] = "2026-09-30T09:30:00.123456Z"
-    return snap
-
-
-def make_live_log_client(now=None):
-    """One running instance whose current attempt log reference is valid."""
-    now = time.time() if now is None else now
-    return make_fleet_client({"work": _live_snapshot(now)})
-
-
 def test_index_has_lazy_overview_slot_and_reads_no_histories():
     now = time.time()
     state = FleetState()
-    gateway = FakeGateway([ManagedInstance("work", "id-work", "running")])
-    gateway.set_snapshot(
-        "id-work", fresh_snapshot(load_snapshot("snapshot-attempt-in-progress.json"), now)
+    gateway = FakeGateway([_contract_instance("work", "aaa111")])
+    gateway.set_contract_snapshot(
+        "aaa111", _fresh_result(_result("status-active"), now)
     )
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
+    gateway.contract_calls.clear()
     app = create_app(
         state=state,
         settings=Settings(poll_interval=5.0),
@@ -462,36 +490,25 @@ def test_index_has_lazy_overview_slot_and_reads_no_histories():
     assert 'hx-get="/overview"' in body
     assert 'hx-trigger="intersect once"' in body
     assert "overview-charts" not in body
-    assert gateway.history_calls == []
-    assert gateway.logs_tree_calls == []
+    assert gateway.contract_calls == []
 
 
-def test_running_row_has_logs_and_live_buttons():
-    client, _, _ = make_live_log_client()
+def test_running_row_has_only_logs_link():
+    client, _, _ = make_fleet_client({"work": _result("status-active")})
     body = client.get("/").text
     assert 'href="/instances/work/history"' in body
-    assert "Live #977" in body
-    assert 'href="/instances/work/attempts/977/2026-09-30T09-30-00.123456Z"' in body
+    # The Live button is gone: rows open the drawer, which links the logs.
+    assert "Live #" not in body
+    assert ">Live<" not in body
     # Neither button opens the drawer: the row's hx-get must not fire.
-    assert body.count('onclick="event.stopPropagation()"') >= 2
+    assert body.count('onclick="event.stopPropagation()"') >= 1
     # The row itself still opens the drawer.
     assert 'hx-get="/instances/work"' in body
 
 
-def test_live_button_hidden_when_reference_invalid():
-    # The stock fixture's start has no fractional seconds: not a valid
-    # attempt reference, so only Logs shows while the row still renders.
+def test_idle_row_has_only_logs_link():
     client, _, _ = make_fleet_client(
-        {"work": load_snapshot("snapshot-attempt-in-progress.json")}
-    )
-    body = client.get("/").text
-    assert 'href="/instances/work/history"' in body
-    assert "Live #" not in body
-
-
-def test_live_button_hidden_without_active_attempt():
-    client, _, _ = make_fleet_client(
-        {"idle": load_snapshot("snapshot-idle-with-last-finished.json")}
+        {"idle": _result("status-idle")}
     )
     body = client.get("/").text
     assert 'href="/instances/idle/history"' in body
@@ -508,12 +525,15 @@ def test_stopped_instances_live_inside_the_single_matrix():
     assert '<div class="inst-name">up</div>' in body
     assert '<div class="inst-name">down</div>' in body
     assert 'data-vc-offline="1"' in body
-    assert 'href="/instances/down/history"' in body
+    assert 'href="/instances/up/history"' in body
+    # Stopped rows have no log button: their row-actions read n/a.
+    assert 'href="/instances/down/history"' not in body
+    assert "row-actions" in body
     # Stopped rows still open the drawer and keep their stripe.
     assert 'hx-get="/instances/down"' in body
     assert "stripe-offline" in body
     # Telemetry cells read as n/a, never as figures.
-    assert body.count("<span class=\"hint\">n/a</span>") >= 1
+    assert body.count('<span class="hint">n/a</span>') >= 1
 
 
 def test_no_not_running_section_without_stopped_instances():
@@ -541,3 +561,51 @@ def test_empty_fleet_message_without_details():
     assert "No managed instances found." in body
     assert '<details class="not-running"' not in body
     assert '<table class="fleet">' not in body
+
+
+def test_empty_fleet_drawer_is_204():
+    client, _ = make_client([])
+    assert client.get("/instances/nope").status_code == 204
+
+
+def test_noted_rows_render_reasons_and_are_never_polled():
+    now = time.time()
+    state = FleetState()
+    gateway = FakeGateway(
+        [
+            ManagedInstance(
+                "c-bad", "bbb222", "running", note="invalid instance name 'Bad Name!'"
+            ),
+            ManagedInstance(
+                "web-1",
+                "aaa111",
+                "running",
+                path=CONTRACT_PATH,
+                instance="web-1",
+                exec_user="agent",
+                note="duplicated instance address 'web-1'",
+                duplicate=True,
+            ),
+            ManagedInstance(
+                "c-bad-2",
+                "ccc333",
+                "running",
+                path=CONTRACT_PATH,
+                instance="c-bad-2",
+                exec_user="agent",
+                note="duplicated instance address 'web-1'",
+                duplicate=True,
+            ),
+        ]
+    )
+    asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
+    assert gateway.contract_calls == []
+    app = create_app(
+        state=state,
+        settings=Settings(poll_interval=5.0),
+        gateway=gateway,
+        start_poller=False,
+    )
+    body = TestClient(app, base_url="http://localhost").get("/").text
+    assert "invalid instance name" in body
+    assert body.count("duplicated instance address") >= 2

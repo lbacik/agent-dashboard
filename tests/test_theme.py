@@ -155,10 +155,25 @@ def test_topbar_chip_reports_control_off():
 
 
 def test_history_page_renders_compact_topbar_with_breadcrumb_and_actions():
-    from test_history import _history_payload_old_and_recent, make_history_client
+    from test_contract_history import _attempt, _envelope, make_contract_client
 
-    client, _, _ = make_history_client(
-        [("work", "running")], {"id-work": _history_payload_old_and_recent()}
+    client, _, _ = make_contract_client(
+        {
+            "abcwork": {
+                None: _envelope(
+                    [
+                        _attempt(
+                            "#42/1",
+                            42,
+                            "2026-11-06T08:50:00Z",
+                            "2026-11-06T09:10:00Z",
+                        )
+                    ],
+                    None,
+                )
+            }
+        },
+        names=("work",),
     )
     body = client.get("/instances/work/history").text
     assert "<h1>Agent fleet dashboard</h1>" in body
@@ -172,48 +187,37 @@ def test_history_page_renders_compact_topbar_with_breadcrumb_and_actions():
     assert ">Refresh</a>" in header
 
 
-def test_attempt_log_page_renders_compact_topbar_with_breadcrumb_and_actions():
-    from test_attempt_log import (
-        STARTED_COLON,
-        STARTED_DASH,
-        TOOL_CALL_NEW,
-        _payload,
-        make_log_client,
-    )
+def test_contract_attempt_page_renders_compact_topbar_with_breadcrumb_and_actions():
+    from test_contract_attempt import _scripted_page, make_attempt_client
 
-    client, _, _ = make_log_client(
-        [("work", "running")], {"id-work": _payload([TOOL_CALL_NEW])}
-    )
-    body = client.get(f"/instances/work/attempts/98/{STARTED_DASH}").text
+    show, export = _scripted_page()
+    client, _ = make_attempt_client(show=show, export=export)
+    body = client.get("/instances/web-1/attempt/%2341%2F1").text
     assert "<h1>Agent fleet dashboard</h1>" in body
     assert '<header class="topbar pinned">' in body
     assert '<nav aria-label="Breadcrumb">' in body
     assert '<a href="/">Fleet</a>' in body
-    assert '<a href="/instances/work/history">work</a>' in body
-    assert f'<span aria-current="page">#98 · {STARTED_COLON}</span>' in body
+    assert '<a href="/instances/web-1/history">web-1</a>' in body
+    assert '<span aria-current="page">#41/1</span>' in body
     header = body.split("<header", 1)[1].split("</header>", 1)[0]
+    assert "topbar-actions" in header
     assert "data is read on demand" in header
     assert ">Refresh</a>" in header
 
 
-def test_progress_page_renders_compact_topbar_with_breadcrumb_and_actions():
-    from test_attempt_log import STARTED_DASH
-    from test_progress import (
-        _progress_payload,
-        _reading_event,
-        make_progress_client,
-    )
+def test_filtered_attempt_page_renders_compact_topbar_with_breadcrumb_and_actions():
+    from test_contract_attempt import _scripted_page, make_attempt_client
 
-    client, _, _ = make_progress_client(
-        [("work", "running")],
-        {"id-work": _progress_payload([_reading_event(1, 8, "2026-09-27T16:33:51Z")])},
-    )
-    body = client.get(f"/instances/work/attempts/98/{STARTED_DASH}/progress").text
+    show, export = _scripted_page()
+    client, _ = make_attempt_client(show=show, export=export)
+    body = client.get("/instances/web-1/attempt/%2341%2F1?level=warning").text
     assert "<h1>Agent fleet dashboard</h1>" in body
     assert '<header class="topbar pinned">' in body
     assert '<nav aria-label="Breadcrumb">' in body
     assert '<a href="/">Fleet</a>' in body
-    assert '<span aria-current="page">Progress</span>' in body
+    assert '<a href="/instances/web-1/history">web-1</a>' in body
+    assert '<span aria-current="page">#41/1</span>' in body
     header = body.split("<header", 1)[1].split("</header>", 1)[0]
+    assert "topbar-actions" in header
     assert "data is read on demand" in header
     assert ">Refresh</a>" in header

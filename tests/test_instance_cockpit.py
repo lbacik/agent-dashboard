@@ -1,45 +1,83 @@
-"""Instance Cockpit: the fleet rail beside the inline drawer.
+"""Instance Cockpit: the fleet rail beside the inline drawer (contract-only).
 
 Selecting a managed instance switches the workspace from the Fleet Matrix
 to the Instance Cockpit: the matrix hides, the Fleet units rail shows on
 the left and the instance details render inline beside it. Leaving takes
 an explicit action (back/close button, Escape, or Back/Forward).
+
+Every instance here is contract-native: running rows poll ``agentctl
+status`` through :meth:`FakeGateway.set_contract_snapshot`, stopped rows
+read the Offline snapshot, and role-only rows (no contract label) are
+never polled.
 """
 
+import asyncio
+import copy
+import json
 import re
+import time
 
-from test_web import load_snapshot
+from fake_gateway import FakeGateway
+from fastapi.testclient import TestClient
 
+from agent_dashboard.app import create_app
+from agent_dashboard.collector import run_cycle
+from agent_dashboard.config import Settings
+from agent_dashboard.fleet import FleetState
+from agent_dashboard.gateway import (
+    CONTRACT_PATH,
+    UNSUPPORTED_NO_CONTRACT_LABEL,
+    ManagedInstance,
+)
 from agent_dashboard.presentation import RANK_IDLE, RANK_LABELS, attention_rank_title
+
+WORK_CID = "aaa111"
+DOWN_CID = "bbb222"
+DOWN_IMAGE = "sha256:" + "ab" * 32
+
+
+def _result(name):
+    """The ``result`` of a pinned package ``status`` fixture."""
+    from agent_operator_contract import documents
+
+    return json.loads(documents.load_fixture(name)["stdout"])["result"]
+
+
+def _contract_instance(name="work", cid=WORK_CID, state="running"):
+    return ManagedInstance(
+        name,
+        cid,
+        state,
+        path=CONTRACT_PATH,
+        instance=name,
+        exec_user="agent",
+        backend="coding-agent",
+    )
 
 
 def make_cockpit_client():
-    """One running plus one stopped instance with telemetry for the runner."""
-    import asyncio
-    import time
-
-    from fake_gateway import FakeGateway
-    from fastapi.testclient import TestClient
-
-    from agent_dashboard.app import create_app
-    from agent_dashboard.collector import run_cycle
-    from agent_dashboard.config import Settings
-    from agent_dashboard.fleet import FleetState
-    from agent_dashboard.gateway import ManagedInstance
+    """One active plus one halted-stopped contract instance."""
+    from agent_dashboard.gateway import OfflineInspect, OfflineMount
 
     now = time.time()
     state = FleetState()
     gateway = FakeGateway(
         [
-            ManagedInstance("work", "id-work", "running"),
-            ManagedInstance("down", "id-down", "exited"),
+            _contract_instance("work", WORK_CID, "running"),
+            _contract_instance("down", DOWN_CID, "exited"),
         ]
     )
-    from test_web import fresh_snapshot
-
-    gateway.set_snapshot(
-        "id-work", fresh_snapshot(load_snapshot("snapshot-attempt-in-progress.json"), now)
+    gateway.set_contract_snapshot(WORK_CID, copy.deepcopy(_result("status-active")))
+    gateway.set_inspect(
+        DOWN_CID,
+        OfflineInspect(
+            running=False,
+            finished_at="2026-11-06T09:58:12.123456789Z",
+            image=DOWN_IMAGE,
+            mounts=(OfflineMount("data-vol", "/data"),),
+        ),
     )
+    gateway.set_offline_snapshot(DOWN_IMAGE, copy.deepcopy(_result("offline-status-halted")))
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
     app = create_app(
         state=state,
@@ -88,8 +126,10 @@ def test_rail_lists_running_and_stopped_with_stripes():
         assert "vc-rail-attempt" in body
         assert "pill-" in body
         assert "vc-rail-headline" in body
-        # Stopped item is marked offline.
-        assert "offline" in body.lower()
+        assert "Working on #42" in body
+        assert "Halted (credential-failure)" in body
+        # Stopped item is not running.
+        assert "not running" in body.lower()
         # Every rail item switches the cockpit like a matrix row.
         assert body.count('hx-target="#drawer-holder"') >= 2
         assert body.count('hx-push-url="/?instance=') >= 2
@@ -113,7 +153,7 @@ def test_index_opens_cockpit_with_selected_rail_item():
     # The drawer renders inside the holder.
     holder = body.partition('id="drawer-holder"')[2]
     assert 'id="drawer"' in holder
-    assert "640,000" in holder
+    assert "Unit cockpit // example-owner/example-repo" in holder
     # The rail marks the inspected instance as selected.
     work_tag = None
     for tag in re.findall(r'<button[^>]*class="vc-rail-item[^"]*"[^>]*>', body):
@@ -190,10 +230,8 @@ def test_cockpit_style_rules():
 
 
 def make_cockpit_client_for(fixture_name):
-    """A cockpit client with one running instance on the given contract snapshot."""
-    from test_web import load_snapshot
-
-    return make_cockpit_client_for_snapshot(load_snapshot(fixture_name))
+    """A cockpit client with one running instance on the given contract fixture."""
+    return make_cockpit_client_for_snapshot(copy.deepcopy(_result(fixture_name)))
 
 
 def cockpit_columns(body):
@@ -211,28 +249,19 @@ def cockpit_columns(body):
 def test_cockpit_drawer_root_carries_instance():
     client, _, _ = make_cockpit_client()
     body = client.get("/instances/work").text
-    assert (
-        '<aside id="drawer" class="drawer" data-scroll-key="drawer" data-instance="work"'
-        in body
-    )
+    assert '<aside id="drawer" class="drawer" data-scroll-key="drawer" data-instance="work"' in body
     assert body.count('id="drawer"') == 1
     assert body.count('class="drawer-inner"') == 1
 
 
 def make_live_cockpit_client():
-    """A cockpit client whose active attempt is a valid Attempt log reference.
+    """A cockpit client whose active attempt feeds the Activity widget.
 
-    The stock fixture's start has no fractional seconds, so it renders no
-    Live button; stamping fractional seconds makes the Activity container
-    and the header Live link appear.
+    The contract path has no ``Live #`` link: the active attempt renders the
+    Activity slot (``hx-get=.../activity``) plus the attempt's figures, and
+    the header links to Attempt history instead.
     """
-    import copy
-
-    from test_web import load_snapshot
-
-    snap = copy.deepcopy(load_snapshot("snapshot-attempt-in-progress.json"))
-    snap["control"]["active_attempt"]["started_at"] = "2026-09-30T09:30:00.123456Z"
-    return make_cockpit_client_for_snapshot(snap)
+    return make_cockpit_client_for("status-active")
 
 
 def test_cockpit_header_bar():
@@ -243,11 +272,11 @@ def test_cockpit_header_bar():
     assert '<h2 class="drawer-title">work</h2>' in head
     assert "example-owner/example-repo" in head
     assert "pill-" in head
-    # Logs link to Attempt history and the Live link to the current log.
+    assert "Working on #42" in head
+    # Logs link to Attempt history; the contract path has no Live link.
     assert 'href="/instances/work/history"' in head
     assert ">Logs<" in head
-    assert "Live #977" in head
-    assert "/instances/work/attempts/977/" in head
+    assert "Live #" not in head
     # Explicit dismissal controls.
     assert "← Fleet Matrix" in head
     assert "drawer-close" in head
@@ -280,37 +309,40 @@ def test_cockpit_control_column_contents():
     assert "/instances/work/control" in control
     # Identity & Intake facts.
     assert "example-owner/example-repo" in control
-    assert "0.4.5" in control
-    assert "running" in control
-    assert "none" in control  # stop plan / handoff idle text
+    assert "0.9.0" in control
+    assert "active" in control
+    assert "coding-agent" in control
+    assert "none" in control  # stop plan idle text
     # Active attempt (not a recovery hold here).
     assert "Active attempt" in control
-    assert "agent/issue-977" in control
-    assert "model_execution" in control
-    assert "2026-09-30T09:30:00Z" in control
+    assert "#42" in control
+    assert "Add CSV export" in control
+    assert "run_step" in control
+    assert "2026-11-06T08:50:00Z" in control
     # Last finished attempt.
     assert "Last finished attempt" in control
-    assert "#961" in control
-    assert "complete" in control
-    assert "812,345" in control
-    assert "#962" in control
+    assert "#41" in control
+    assert "Delivered" in control
+    assert "#77" in control
     # The command log lives in the console fragment the slot loads.
     assert "/instances/work/control" in control
     commands = client.get("/instances/work/control").text
+    assert "ctl-composer" in commands
     assert "Commands (last 10 from telemetry)" in commands
 
 
 def test_cockpit_recovery_hold_replaces_active_attempt():
-    client = make_cockpit_client_for("snapshot-recovery-hold.json")
+    client = make_cockpit_client_for("status-recovering")
     body = client.get("/instances/work").text
     cols = cockpit_columns(body)
     control = cols["control"]
-    assert "Recovery hold" in control
-    assert "result comment confirmation is not known yet" in control
-    assert "agentctl recovery retry" in control
-    assert "<code" in control
-    assert 'id="recovery-next-action"' in control
-    assert "Active attempt" not in control
+    assert "Recovering" in body
+    # No current attempt on a recovering instance: the slot reads none.
+    assert "Active attempt" in control
+    assert "<dd>none</dd>" in control
+    # The last finished attempt stays visible.
+    assert "#41" in control
+    assert "Delivered" in control
 
 
 def test_cockpit_telemetry_column_contents():
@@ -325,28 +357,28 @@ def test_cockpit_telemetry_column_contents():
     assert "activity-sum" in telemetry
     assert 'data-scroll-key="activity-body"' in telemetry
     assert 'hx-get="/instances/work/activity"' in telemetry
-    # Attempt telemetry: budget bar and figures, context, turns, cache,
-    # errors, soft threshold and handoff status; nothing dropped.
+    # Current attempt figures from the contract snapshot.
     assert "budget-bar" in telemetry
-    assert "640,000" in telemetry
-    assert "512,000" in telemetry
-    assert "128,000" in telemetry
-    assert "4,000,000" in telemetry
-    assert "3,200,000" in telemetry
-    assert "percentage" in telemetry
-    assert "148,000" in telemetry
-    assert "200,000" in telemetry
-    assert "151,200" in telemetry
-    assert "86%" in telemetry
-    assert "0 / 3" in telemetry  # consecutive errors
-    assert "Consecutive errors" in telemetry
-    assert "Handoff status" in telemetry
-    assert "120,000" in telemetry  # tokens by category
-    assert "350,000" in telemetry
-    assert "42,000" in telemetry
-    assert "sub-a1" in telemetry  # subagent contexts
-    assert "sub-a2" in telemetry
-    assert "not exposed through the gateway" in telemetry  # rate-limit reason
+    assert "412,530" in telemetry
+    assert "1,834,221" in telemetry
+    assert "2,000,000" in telemetry
+    assert "enforced" in telemetry
+    assert "$3.41" in telemetry
+    assert "$20.00" in telemetry
+    assert "1,325 s" in telemetry
+    assert "7,200 s" in telemetry
+    assert "118" in telemetry  # tool calls
+    # The snapshot reports no soft threshold, cache hit rate, handoff or
+    # per-origin spend: those cells read unknown, never zero.
+    assert "figure-unknown" in telemetry
+    assert "unknown" in telemetry
+    assert "not applicable" in telemetry
+    assert "Sub-agents" in telemetry
+    # Legacy telemetry has no contract counterpart.
+    assert "640,000" not in telemetry
+    assert "Consecutive errors" not in telemetry
+    assert "Handoff status" not in telemetry
+    assert "sub-a1" not in telemetry
 
 
 def test_cockpit_history_column_contents():
@@ -361,25 +393,28 @@ def test_cockpit_history_column_contents():
     assert 'hx-trigger="load"' in history
     # Recent events with their timestamps.
     assert "Recent events" in history
-    assert "attempt_claimed" in history
-    assert "2026-09-30T09:30:00Z" in history
+    assert "claim_opened" in history
+    assert "08:50:00" in history
+    assert "Attempt history" in history
 
 
 def test_cockpit_idle_drawer_keeps_facts_without_live_links():
-    client = make_cockpit_client_for("snapshot-idle-with-last-finished.json")
+    client = make_cockpit_client_for("status-idle")
     body = client.get("/instances/work").text
     cols = cockpit_columns(body)
-    assert "No current attempt (n/a)" in cols["telemetry"]
-    # Consecutive errors and the last finished attempt stay visible.
-    assert "0 / 3" in cols["telemetry"]
-    assert "#961" in cols["control"]
-    # History link stays; the Live link needs a current Attempt log.
+    assert "No attempt in progress." in cols["telemetry"]
+    assert "No attempt in progress." in cols["history"] or "Delivered" in cols["control"]
+    # The last finished attempt stays visible.
+    assert "#41" in cols["control"]
+    assert "Delivered" in cols["control"]
+    # History link stays; the contract path never renders a Live link.
     assert 'href="/instances/work/history"' in body
     assert "Live #" not in body
+    assert 'hx-get="/instances/work/activity"' not in body
 
 
 def test_cockpit_idle_drawer_keeps_every_module_number():
-    client = make_cockpit_client_for("snapshot-idle-with-last-finished.json")
+    client = make_cockpit_client_for("status-idle")
     body = client.get("/instances/work").text
     titles = re.findall(r"<h3[^>]*>(\d\d // [^<]+)</h3>", body)
     assert [t.partition(" //")[0] for t in titles] == ["01", "02", "03", "04", "05", "06"]
@@ -391,24 +426,11 @@ def test_cockpit_idle_drawer_keeps_every_module_number():
 
 
 def make_cockpit_client_for_snapshot(snap):
-    """A cockpit client with one running instance on an explicit snapshot dict."""
-    import asyncio
-    import time
-
-    from fake_gateway import FakeGateway
-    from fastapi.testclient import TestClient
-    from test_web import fresh_snapshot
-
-    from agent_dashboard.app import create_app
-    from agent_dashboard.collector import run_cycle
-    from agent_dashboard.config import Settings
-    from agent_dashboard.fleet import FleetState
-    from agent_dashboard.gateway import ManagedInstance
-
+    """A cockpit client with one running instance on an explicit result dict."""
     now = time.time()
     state = FleetState()
-    gateway = FakeGateway([ManagedInstance("work", "id-work", "running")])
-    gateway.set_snapshot("id-work", fresh_snapshot(snap, now))
+    gateway = FakeGateway([_contract_instance("work", WORK_CID, "running")])
+    gateway.set_contract_snapshot(WORK_CID, copy.deepcopy(snap))
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
     app = create_app(
         state=state,
@@ -420,25 +442,30 @@ def make_cockpit_client_for_snapshot(snap):
 
 
 def test_cockpit_reduced_fragments_keep_drawer_root():
-    import copy
+    from agent_operator_contract import documents
 
-    from test_web import load_snapshot
-
-    client = make_cockpit_client_for("snapshot-attempt-in-progress.json")
-    snap = copy.deepcopy(load_snapshot("snapshot-attempt-in-progress.json"))
-    snap["schema_version"] = 2
-    unsupported = make_cockpit_client_for_snapshot(snap).get("/instances/work").text
+    client = make_cockpit_client_for("status-active")
+    gateway_mismatch = FakeGateway([_contract_instance("work", WORK_CID, "running")])
+    fixture = documents.load_fixture("contract-mismatch")
+    gateway_mismatch.set_contract_status(WORK_CID, fixture["stdout"].encode(), fixture["exit_code"])
+    now = time.time()
+    mismatch_state = FleetState()
+    asyncio.run(run_cycle(mismatch_state, gateway_mismatch, max_concurrent_execs=4, now=now))
+    mismatch_app = create_app(
+        state=mismatch_state,
+        settings=Settings(poll_interval=5.0),
+        gateway=gateway_mismatch,
+        start_poller=False,
+    )
+    unsupported = TestClient(mismatch_app, base_url="http://localhost").get("/instances/work").text
     assert (
         '<aside id="drawer" class="drawer" data-scroll-key="drawer" data-instance="work"'
         in unsupported
     )
-    assert "unsupported schema v2" in unsupported
+    assert "Contract mismatch" in unsupported
     assert "closeDrawer()" in unsupported
     gone = client.get("/instances/nope").text
-    assert (
-        '<aside id="drawer" class="drawer" data-scroll-key="drawer" data-instance="nope"'
-        in gone
-    )
+    assert '<aside id="drawer" class="drawer" data-scroll-key="drawer" data-instance="nope"' in gone
     assert "gone" in gone.lower()
     assert gone.count("closeDrawer()") >= 2
 
@@ -468,9 +495,7 @@ def test_cockpit_grid_style_rules():
     import re as _re
 
     cockpit_rules = "\n".join(
-        line
-        for line in css.splitlines()
-        if "vc-cockpit" in line or "cockpit" in line
+        line for line in css.splitlines() if "vc-cockpit" in line or "cockpit" in line
     )
     assert cockpit_rules
     assert _re.search(r"#[0-9a-fA-F]{3,8}\b", cockpit_rules) is None
@@ -478,7 +503,9 @@ def test_cockpit_grid_style_rules():
 
 
 def test_rail_head_counts_and_offline_group():
-    client, _, _ = make_cockpit_client()
+    client, _, gateway = make_cockpit_client()
+    # Only the running contract row is polled; the stopped row reads offline.
+    assert gateway.contract_calls == [(WORK_CID, "agent")]
     for path in ("/", "/partials/fleet"):
         body = client.get(path).text
         head = body.partition("vc-rail-head")[2].partition("</div>")[0]
@@ -487,7 +514,7 @@ def test_rail_head_counts_and_offline_group():
         assert "<summary>Offline units (1)</summary>" in stopped
         assert 'data-instance="down"' in stopped.partition("</details>")[0]
         assert (
-            '<span class="vc-rail-rank" title="Attention rank 7: offline'
+            '<span class="vc-rail-rank" title="Attention rank 0: needs operator'
             ' (lower needs the operator sooner)">OFF</span>'
         ) in body
 
@@ -502,7 +529,7 @@ def test_rail_rank_tag_explains_the_attention_rank():
     assert running
     for text in running:
         assert by_text[text].startswith(f"Attention rank {text[1:]}: ")
-    assert by_text["OFF"].startswith("Attention rank 7: offline")
+    assert by_text["OFF"].startswith("Attention rank 0: needs operator")
 
 
 def test_attention_rank_title_covers_every_rank():
@@ -530,3 +557,33 @@ def test_cockpit_modules_are_numbered_cards_in_order():
     head = body.partition('class="drawer-head"')[2].partition("vc-cockpit-grid")[0]
     assert '<span class="vc-hl-label">Status headline</span>' in head
     assert "Unit cockpit // example-owner/example-repo" in head
+
+
+def test_unsupported_row_never_polls_and_headline_names_labels():
+    """A role-only row keeps its headline and is never polled (contract-path mirror)."""
+    now = time.time()
+    state = FleetState()
+    gateway = FakeGateway(
+        [
+            _contract_instance("work", WORK_CID, "running"),
+            ManagedInstance(
+                "legacy",
+                "ccc333",
+                "running",
+                note=UNSUPPORTED_NO_CONTRACT_LABEL,
+            ),
+        ]
+    )
+    gateway.set_contract_snapshot(WORK_CID, copy.deepcopy(_result("status-active")))
+    asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
+    assert gateway.contract_calls == [(WORK_CID, "agent")]
+    app = create_app(
+        state=state,
+        settings=Settings(poll_interval=5.0),
+        gateway=gateway,
+        start_poller=False,
+    )
+    client = TestClient(app, base_url="http://localhost")
+    body = client.get("/").text
+    assert "Unreachable: no contract label" in body
+    assert "add the agent-operator discovery labels" in body

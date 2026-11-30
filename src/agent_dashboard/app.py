@@ -1240,9 +1240,10 @@ def create_app(
         Returns ``(row, show, entry, sealed, message, status, cached_data)``:
         ``message`` is not None when the route should render it instead of
         the artifact (a banner in the preview fragment, plain text for the
-        download). ``status`` is 404 for an unknown instance, a legacy
-        instance, an invalid reference, an unknown Attempt or an unlisted
-        path; anything else renders with status 200, never an error.
+        download). ``status`` is 404 for an unknown instance, an
+        unsupported instance, an invalid reference, an unknown Attempt or
+        an unlisted path; anything else renders with status 200, never an
+        error.
         ``cached_data`` carries the verified artifact bytes when the Sealed
         Attempt Archive cache already holds them (no Docker call ran), else
         None. No Docker call runs before the path passes the read
@@ -1973,8 +1974,9 @@ def create_app(
         action row opens its call and result together in slots under the
         row, verified per slot against the manifest sha256. The manifest
         below is collapsed to the files no action refers to, with the
-        complete manifest downloadable. An unknown instance, a legacy
-        instance, an invalid reference and an unknown Attempt each render
+        complete manifest downloadable. An unknown instance, an
+        unsupported instance, an invalid reference and an unknown Attempt
+        each render
         a clear message with status 404; a gateway failure, a malformed
         reply and an unreadable archive render a clear message with status
         200, never an error.
