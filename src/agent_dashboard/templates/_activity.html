@@ -15,7 +15,7 @@
 {% macro file_link(file) -%}
 {{ log_url }}{% if log_file_query %}?q={{ file | urlencode }}{% endif %}
 {%- endmacro %}
-<span id="{{ summary_id }}" class="activity-sum" hx-swap-oob="true">{% if error %}unavailable{% elif activity.state == "tool" %}<strong>{{ activity.current[-1].evidence.tool }}</strong> running {{ cur_elapsed }}{% elif activity.state == "model" %}model working · {{ since_elapsed }}{% if activity.last_call %} · last: {{ activity.last_call.evidence.tool }}{% endif %}{% else %}no events yet{% endif %}</span>
+<span id="{{ summary_id }}" class="activity-sum" hx-swap-oob="true">{% if error %}unavailable{% elif activity.state == "tool" %}<strong>{{ activity.current[-1].evidence.tool }}</strong> running {{ cur_elapsed }}{% elif activity.state == "step" %}<strong>{{ step_label }}</strong> · {{ since_elapsed }}{% elif activity.state == "model" %}model working · {{ since_elapsed }}{% if activity.last_call %} · last: {{ activity.last_call.evidence.tool }}{% endif %}{% else %}no events yet{% endif %}</span>
 {% if error %}
 <p class="hint">{{ error }}{% if log_url %} <a href="{{ log_url }}">Open the Attempt log</a>{% endif %}</p>
 {% else %}
@@ -30,6 +30,8 @@
       <span class="age">running {{ cur_elapsed }}{% if a.current | length > 1 %} · {{ a.current | length - 1 }} more in parallel{% endif %}</span>
     </span>
     <a class="activity-link" href="{{ file_link(cur.evidence.file) }}" title="Open in the Attempt log">log</a>
+    {% elif a.state == "step" %}
+    <span class="activity-now-main"><strong>{{ step_label }}</strong> <span class="age">{{ since_elapsed }} ago</span></span>
     {% elif a.state == "model" %}
     <span class="activity-now-main"><strong>Model is working</strong> <span class="age">{{ since_elapsed }} since the last event</span></span>
     {% else %}
@@ -39,6 +41,8 @@
   {% if a.state == "tool" %}
   {% if cur_head %}<div class="activity-io-head" title="{{ cur_head }}">{{ cur_head }}</div>{% endif %}
   <pre class="activity-io" data-scroll-key="activity-now-{{ cur.evidence.file }}">{{ cur_body }}</pre>
+  {% elif a.state == "step" %}
+  {% if a.since.detail %}<div class="activity-io-head" title="{{ a.since.detail }}">{{ a.since.detail | truncate(300) }}</div>{% endif %}
   {% elif message %}
   <p class="activity-message" title="{{ message }}">“{{ message }}”</p>
   {% endif %}

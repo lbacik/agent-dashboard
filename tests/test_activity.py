@@ -20,6 +20,7 @@ from agent_dashboard.activity import (
     elapsed_text,
     find_activity,
     result_preview,
+    step_label,
     turn_pairs,
 )
 from agent_dashboard.app import create_app
@@ -187,6 +188,106 @@ def test_model_working_uses_last_event_and_last_message():
     assert activity.state == "model"
     assert activity.since is not None and activity.since.seq == 3
     assert activity.last_message is not None and activity.last_message.seq == 3
+
+
+def test_step_after_model_execution_finished():
+    events = _parsed(
+        [
+            _ev("model_execution_started", "issue_body_length=10"),
+            _ev("tool_call", "Bash [main] -> 0001_tool_call.json"),
+            _ev("tool_result", "Bash [main] -> 0002_tool_result.json"),
+            _ev("model_response", "-> 0003_model_response.txt (chars=3)"),
+            _ev("model_execution_finished", "status=succeeded; done."),
+            _ev("final_check_started", "check=uv run pytest"),
+        ]
+    )
+    activity = find_activity(events)
+    assert activity.state == "step"
+    assert activity.since is not None and activity.since.seq == 6
+    assert step_label(activity.since) == "Final check started"
+    # The last call stays; the model's last message is not "now" any more.
+    assert activity.last_call is not None and activity.last_call.seq == 2
+    assert activity.last_message is None
+
+
+def test_step_before_model_execution_starts():
+    events = _parsed(
+        [
+            _ev("issue_claimed", "title='x'"),
+            _ev("setup_started", ""),
+        ]
+    )
+    activity = find_activity(events)
+    assert activity.state == "step"
+    assert activity.since is not None and activity.since.seq == 2
+
+
+def test_model_working_once_model_execution_starts():
+    events = _parsed(
+        [
+            _ev("setup_succeeded", ""),
+            _ev("model_dispatch_starting", "continuation=True"),
+            _ev("model_execution_started", "issue_body_length=10"),
+        ]
+    )
+    assert find_activity(events).state == "model"
+
+
+def test_redispatch_after_a_finish_reads_as_model_working():
+    events = _parsed(
+        [
+            _ev("model_execution_started", ""),
+            _ev("model_execution_finished", "status=succeeded"),
+            _ev("final_check_failed", ""),
+            _ev("model_execution_started", ""),
+            _ev("model_response", "-> 0001_model_response.txt (chars=3)"),
+        ]
+    )
+    assert find_activity(events).state == "model"
+
+
+def test_finish_whose_start_fell_out_of_the_tail_reads_as_a_step():
+    events = _parsed(
+        [
+            _ev("model_response", "-> 0001_model_response.txt (chars=3)"),
+            _ev("model_execution_finished", "status=succeeded"),
+        ]
+    )
+    assert find_activity(events).state == "step"
+
+
+def test_step_label_drops_the_native_prefix():
+    events = _parsed([_ev("native.final_check_started", "")])
+    assert step_label(events[0]) == "Final check started"
+
+
+def test_activity_shows_the_agent_step_outside_the_model():
+    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
+    events = [
+        _ev("model_execution_started", ""),
+        _ev("tool_call", "Bash [main] -> 0001_tool_call.json"),
+        _ev("tool_result", "Bash [main] -> 0002_tool_result.json"),
+        _ev("model_response", "-> 0003_model_response.txt (chars=3)"),
+        _ev("model_execution_finished", "status=succeeded"),
+        _ev("final_check_started", "check=uv run pytest"),
+    ]
+    client, _, _ = make_activity_client(
+        snapshot,
+        _payload(events),
+        {
+            "0001_tool_call.json": BASH_CALL,
+            "0002_tool_result.json": BASH_RESULT,
+            "0003_model_response.txt": MODEL_TXT,
+        },
+    )
+    body = client.get("/instances/work/activity").text
+    assert 'class="activity-now activity-now-step"' in body
+    assert "<strong>Final check started</strong>" in body
+    assert "check=uv run pytest" in body
+    assert "Model is working" not in body
+    assert "model working" not in body
+    assert "working on the widget" not in body
+    assert "Last call" in body
 
 
 def test_empty_stream_reads_as_empty():

@@ -30,6 +30,7 @@ from .activity import (
     find_activity,
     parse_ts,
     result_preview,
+    step_label,
 )
 from .attempt_log import (
     event_names,
@@ -855,10 +856,12 @@ def create_app(
                     view["cur_elapsed"] = elapsed_text(
                         current.timestamp_text, now=now
                     )
-                elif activity.state == "model" and activity.since is not None:
+                elif activity.state in ("model", "step") and activity.since is not None:
                     view["since_elapsed"] = elapsed_text(
                         activity.since.timestamp_text, now=now
                     )
+                    if activity.state == "step":
+                        view["step_label"] = step_label(activity.since)
                 if activity.last_call is not None and activity.last_result is not None:
                     call_content, _ = await read(activity.last_call.evidence.file)
                     res_content, res_truncated = await read(
@@ -1009,7 +1012,7 @@ def create_app(
             if not has_evidence(rows):
                 # No tool calls in the events (coding-agent): read them from
                 # the transcript, Evidence included, in one more exec. When
-                # it cannot be read, the events alone show the model working.
+                # it cannot be read, the events alone show the latest step.
                 try:
                     transcript = await export([TRANSCRIPT_PATH])
                 except (GatewayError, ValueError):

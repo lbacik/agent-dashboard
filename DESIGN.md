@@ -174,6 +174,12 @@ intact.
   the history column sits directly under the control column on the left
   (rows `auto 1fr`, so 05 starts right under 02); below 1050px the
   cockpit is one column in module order 01 to 06.
+- **Activity Now pane**: its left edge and pulse name what is running —
+  accent for a tool call, purple for the model (only inside a model
+  execution window: after `model_execution_started`, before
+  `model_execution_finished`), blue (`--info-ink`) for the agent's own
+  step outside it (setup, final check, push…: the latest event's name in
+  words plus its detail), grey before any event.
 
 ## Theme: light only (for now)
 

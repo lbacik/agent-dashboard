@@ -1,8 +1,9 @@
 """Contract Activity: ``Now`` and ``Last call`` from the Attempt Archive.
 
 The drawer's Activity widget shows the same panes for a contract instance
-as for a legacy one (ADR 0017): the tool call running now (or the model
-working), and the last paired call with its response. The legacy widget
+as for a legacy one (ADR 0017): the tool call running now (or the agent's
+step outside the model, or the model working), and the last paired call
+with its response. The legacy widget
 reads the Attempt log tail; a contract instance exposes the same material
 through its Attempt Archive instead:
 
@@ -21,8 +22,8 @@ through its Attempt Archive instead:
   ``transcript.jsonl`` member instead: one ``request``/``response`` record
   per model call, tool calls and results inline. :func:`read_transcript`
   maps it onto the same legacy rows plus in-memory Evidence files, so the
-  same panes render. A backend with neither reads as the model working,
-  never as an error.
+  same panes render. A backend with neither shows its latest event as the
+  agent's step, never as an error.
 
 Every member is verified (size and ``sha256``) against the export's own
 manifest before it is used; nothing about the unsealed archive is kept

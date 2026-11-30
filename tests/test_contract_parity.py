@@ -634,6 +634,22 @@ def test_activity_model_working_after_the_last_result():
     assert "Lint the tree" in body
 
 
+def test_activity_shows_the_agent_step_after_the_model_finished():
+    archive = dict(ARCHIVE)
+    archive["events.jsonl"] = ARCHIVE["events.jsonl"].rsplit(b"\n", 2)[0] + b"\n" + _events(
+        ("2026-11-06T09:01:30Z", "native.model_execution_finished", "status=succeeded"),
+        ("2026-11-06T09:01:31Z", "native.final_check_started", "check=uv run pytest"),
+    )
+    client, gateway = _make_client()
+    gateway.set_contract_archive(CONTRACT_CID, ATTEMPT, archive)
+    body = client.get("/instances/web-0/activity").text
+    assert 'class="activity-now activity-now-step"' in body
+    assert "<strong>Final check started</strong>" in body
+    assert "check=uv run pytest" in body
+    assert "Model is working" not in body
+    assert "Lint the tree" in body
+
+
 def test_activity_falls_back_to_the_snapshot_when_the_archive_is_unreadable():
     client, gateway = _make_client()  # no archive scripted: not_found
     body = client.get("/instances/web-0/activity").text
@@ -773,11 +789,15 @@ def test_activity_model_working_after_a_transcript_tool_result():
     assert "Private musing." not in body
 
 
-def test_activity_without_a_transcript_reads_as_the_model_working():
+def test_activity_without_a_transcript_shows_the_latest_step():
+    # Nothing says the model is running: the latest event is the step.
     client, gateway = _make_client()
     gateway.set_contract_archive(CONTRACT_CID, ATTEMPT, {"events.jsonl": STEP_EVENTS})
     body = client.get("/instances/web-0/activity").text
-    assert 'class="activity-now activity-now-model"' in body
+    assert 'class="activity-now activity-now-step"' in body
+    assert "<strong>Step opened</strong>" in body
+    assert "step opened process#1" in body
+    assert "Model is working" not in body
     assert "Last call" not in body
     assert "Could not read" not in body
 
