@@ -3,8 +3,8 @@
 Covers the issue's acceptance criteria that the earlier tickets did not:
 path selection and naming in discovery, misconfigured and duplicated rows,
 the pinned ``status`` argv, the reply-class poll table, headline and rank
-tiers (including unknown enums), the collector cycle, contract/legacy sort
-order, and web coverage through the replay runner.
+tiers (including unknown enums), the collector cycle, contract/unsupported
+sort order, and web coverage through the replay runner.
 """
 
 import asyncio
@@ -41,7 +41,7 @@ from agent_dashboard.gateway import (
     AGENTCTL_PATH,
     CONTRACT_LABEL,
     CONTRACT_PATH,
-    LEGACY_PATH,
+    UNSUPPORTED_NO_CONTRACT_LABEL,
     ControlExec,
     ControlTimeoutError,
     DockerGateway,
@@ -161,9 +161,12 @@ def test_contract_label_wins_over_legacy():
     assert row.backend == "coding-agent"
 
 
-def test_legacy_row_keeps_legacy_path():
+def test_role_only_row_is_unsupported():
     rows = parse_ps_output(_ps_row("abc123", "worker-1", "running"))
-    assert [(r.name, r.path) for r in rows] == [("worker-1", LEGACY_PATH)]
+    assert len(rows) == 1
+    (row,) = rows
+    assert (row.name, row.path) == ("worker-1", CONTRACT_PATH)
+    assert row.note == UNSUPPORTED_NO_CONTRACT_LABEL
 
 
 def test_oneoff_and_offline_read_marker_rows_are_ignored():
@@ -216,7 +219,6 @@ def test_misconfigured_rows_are_never_polled():
     )
     _run(state, gateway)
     assert gateway.contract_calls == []
-    assert gateway.telemetry_calls == []
     (first, second) = _rows(state)
     assert "invalid instance name" in first.headline
     assert "missing exec-user" in second.headline
@@ -248,7 +250,7 @@ def test_two_containers_sharing_an_address_are_never_addressed():
     assert all("duplicated instance address" in r.headline for r in rendered)
 
 
-def test_legacy_name_equal_to_contract_instance_is_a_duplicate():
+def test_role_only_name_equal_to_contract_instance_is_a_duplicate():
     output = "\n".join(
         [
             _ps_row("aaa", "web-1", "running"),
@@ -257,13 +259,15 @@ def test_legacy_name_equal_to_contract_instance_is_a_duplicate():
     )
     rows = parse_ps_output(output)
     assert len(rows) == 2
-    assert all(r.note and "duplicated instance address" in r.note for r in rows)
+    assert all(r.duplicate for r in rows)
+    by_id = {r.container_id: r for r in rows}
+    assert "duplicated instance address" in (by_id["bbb"].note or "")
+    assert by_id["aaa"].note == UNSUPPORTED_NO_CONTRACT_LABEL
 
     state = FleetState()
     gateway = FakeGateway(rows)
     _run(state, gateway)
     assert gateway.contract_calls == []
-    assert gateway.telemetry_calls == []
 
 
 # --- status argv -------------------------------------------------------------
@@ -662,14 +666,17 @@ def test_unreachable_contract_row_tooltip_stays_unreachable():
     assert "needs operator" not in row.rank_title
 
 
-def test_legacy_unreachable_row_tooltip_stays_unreachable():
+def test_unsupported_row_tooltip_stays_unreachable():
     state = FleetState()
-    gateway = FakeGateway([ManagedInstance("old-1", "def456", "running")])
-    gateway.set_timeout("def456")
+    gateway = FakeGateway(
+        parse_ps_output(_ps_row("def456", "old-1", "running"))
+    )
     _run(state, gateway)
+    assert gateway.contract_calls == []
     (row,) = _rows(state)
     assert row.reach == "unreachable"
     assert row.rank == 0
+    assert "no contract label" in row.headline
     assert "unreachable" in row.rank_title
     assert "needs operator" not in row.rank_title
 
@@ -692,7 +699,7 @@ def test_fleet_html_carries_the_needs_operator_tooltip():
 # --- collector cycle ---------------------------------------------------------
 
 
-def test_cycle_polls_contract_as_its_user_and_keeps_legacy_telemetry():
+def test_cycle_polls_contract_as_its_user_and_never_polls_unsupported():
     state = FleetState()
     gateway = FakeGateway(
         [
@@ -705,18 +712,22 @@ def test_cycle_polls_contract_as_its_user_and_keeps_legacy_telemetry():
                 exec_user="someone",
                 backend="coding-agent",
             ),
-            ManagedInstance("old-1", "def456", "running"),
+            ManagedInstance(
+                "old-1",
+                "def456",
+                "running",
+                note=UNSUPPORTED_NO_CONTRACT_LABEL,
+            ),
         ]
     )
     gateway.set_contract_snapshot("abc123", _result("status-idle"))
-    gateway.set_snapshot("def456", {"schema_version": 1})
     _run(state, gateway)
     assert gateway.contract_calls == [("abc123", "someone")]
-    assert gateway.telemetry_calls == ["def456"]
     by_name = {r.name: r for r in _rows(state)}
     assert by_name["web-1"].path == CONTRACT_PATH
     assert by_name["web-1"].backend == "coding-agent"
-    assert by_name["old-1"].path == LEGACY_PATH
+    assert by_name["old-1"].path == CONTRACT_PATH
+    assert "no contract label" in by_name["old-1"].headline
 
 
 def test_contract_mismatch_row_is_unsupported_and_names_supported():
@@ -741,11 +752,16 @@ def test_contract_mismatch_row_is_unsupported_and_names_supported():
     assert "[1]" in row.headline
 
 
-def test_contract_and_legacy_rows_sort_together():
+def test_contract_and_unsupported_rows_sort_together():
     state = FleetState()
     gateway = FakeGateway(
         [
-            ManagedInstance("z-idle", "aaa111", "running"),
+            ManagedInstance(
+                "z-unpolled",
+                "aaa111",
+                "running",
+                note=UNSUPPORTED_NO_CONTRACT_LABEL,
+            ),
             ManagedInstance(
                 "a-contract",
                 "bbb222",
@@ -756,11 +772,11 @@ def test_contract_and_legacy_rows_sort_together():
             ),
         ]
     )
-    gateway.set_snapshot("aaa111", {"schema_version": 1})
     gateway.set_contract_snapshot("bbb222", _result("status-active"))
     _run(state, gateway)
+    assert gateway.contract_calls == [("bbb222", "agent")]
     names = [r.name for r in _rows(state)]
-    assert names == ["a-contract", "z-idle"]
+    assert names == ["z-unpolled", "a-contract"]
 
 
 # --- web coverage through the replay runner ----------------------------------
