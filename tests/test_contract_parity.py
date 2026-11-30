@@ -162,9 +162,7 @@ def _cockpit_layout(body: str) -> list[tuple[str, str]]:
     layout: list[tuple[str, str]] = []
     for chunk in body.split('data-col="')[1:]:
         column = chunk.partition('"')[0]
-        for title in re.findall(
-            r'class="(?:vc-module-bar|activity-label)">(\d\d // [^<]+)<', chunk
-        ):
+        for title in re.findall(r"<h3[^>]*>(\d\d // [^<]+)</h3>", chunk):
             layout.append((column, title))
     return layout
 
@@ -199,6 +197,51 @@ def test_cockpit_modules_and_columns_match_the_legacy_cockpit():
     assert contract == legacy
 
 
+def test_cockpit_modules_are_collapsible_with_stable_keys_on_both_paths():
+    """Every module is a <details> bar with the same persist key on both paths.
+
+    01–06 render as `<details class="vc-module" data-persist="cockpit-NN">`
+    with a `<summary class="vc-module-bar">` carrying the module title as a
+    heading, defaulting to open; the idle 03 Activity placeholder shares the
+    live Activity key, so one stored choice covers both variants.
+    """
+    client, _ = _make_client()
+    for path in ("legacy-0", "web-0"):
+        body = client.get(f"/instances/{path}").text
+        for key, title in (
+            ("cockpit-01", "01 // Control console"),
+            ("cockpit-02", "02 // Identity &amp; last attempt"),
+            ("cockpit-03", "03 // Activity"),
+            ("cockpit-04", "04 // Current attempt"),
+            ("cockpit-05", "05 // Attempt statistics"),
+            ("cockpit-06", "06 // Recent events"),
+        ):
+            module = body.partition(f'data-persist="{key}"')[2].partition(
+                "</details>"
+            )[0]
+            assert module, (path, key)
+            assert "vc-module-bar" in module and "<summary" in module, (path, key)
+            assert title in module, (path, key, title)
+        assert body.count('data-persist="cockpit-') == 6, path
+        assert "<section" not in body, path
+
+
+def test_cockpit_idle_activity_shares_the_live_activity_key():
+    """Without a current attempt both paths keep one shared Activity key."""
+    from agent_operator_contract import documents
+
+    idle = json.loads(documents.load_fixture("status-idle")["stdout"])["result"]
+    client, _ = _make_client(contract=idle)
+    for path in ("legacy-0", "web-0"):
+        body = client.get(f"/instances/{path}").text
+        assert "No attempt in progress." in body, path
+        activity = body.partition('data-persist="cockpit-03"')[2].partition(
+            "</details>"
+        )[0]
+        assert "03 // Activity" in activity, path
+        assert "<summary" in activity, path
+
+
 def test_current_attempt_rows_match_the_legacy_layout():
     client, _ = _make_client()
     rows = re.compile(r"<dt>(.*?)</dt>", re.S)
@@ -206,7 +249,7 @@ def test_current_attempt_rows_match_the_legacy_layout():
     contract_body = client.get("/instances/web-0").text
 
     def current_rows(body: str) -> list[str]:
-        module = body.partition("04 // Current attempt")[2].partition("</section>")[0]
+        module = body.partition("04 // Current attempt")[2].partition("</details>")[0]
         cells = []
         for cell in rows.findall(module):
             cell = re.sub(r"<span[^>]*>.*?</span>", "", cell, flags=re.S)
@@ -245,7 +288,7 @@ def test_current_attempt_rows_match_the_legacy_layout():
     # with a window, no separate Auto-compact or Compactions rows, and no
     # continuation tail on Turns.
     for body in (legacy_body, contract_body):
-        module = body.partition("04 // Current attempt")[2].partition("</section>")[0]
+        module = body.partition("04 // Current attempt")[2].partition("</details>")[0]
         assert "of window" not in module
         assert "continuation " not in module
         assert len(re.findall(r"<dt>Auto-compact threshold", module)) == 1
@@ -311,7 +354,7 @@ def test_1_1_matrix_cell_and_cockpit_render_token_figures():
     assert "↻1" in matrix
     assert "anchored on provider-reported input" in matrix
     body = client.get("/instances/web-0").text
-    module = body.partition("04 // Current attempt")[2].partition("</section>")[0]
+    module = body.partition("04 // Current attempt")[2].partition("</details>")[0]
     # Main context block: scale to the Handoff Threshold, danger tick at the
     # compared threshold, grey tick at the peak, facts with N left.
     assert "0 … 150,000 (Handoff Threshold)" in module
@@ -346,7 +389,7 @@ def test_1_1_local_estimate_context_is_hatched():
     assert "98,234 / 140,000" in matrix
     assert "ctx-bar hatched" in matrix
     body = client.get("/instances/web-0").text
-    module = body.partition("04 // Current attempt")[2].partition("</section>")[0]
+    module = body.partition("04 // Current attempt")[2].partition("</details>")[0]
     assert "ctx-bar hatched" in module
     assert "local estimate, no measured response yet" in body
 
@@ -369,7 +412,7 @@ def test_simple_coding_agent_renders_auto_compact_and_fallback():
     assert "100,343 / 367,000" in matrix
     assert "ctx-bar" in matrix
     body = client.get("/instances/web-0").text
-    module = body.partition("04 // Current attempt")[2].partition("</section>")[0]
+    module = body.partition("04 // Current attempt")[2].partition("</details>")[0]
     assert "0 … 400,000 (Model Context Window)" in module
     assert "Auto-compact threshold" in module and "367,000" in module
     assert "Usable Threshold" in module
@@ -387,7 +430,7 @@ def test_legacy_path_renders_the_same_main_context_block():
     """The legacy path renders the same elements, unknown where it lacks them."""
     client, _ = _make_client()
     body = client.get("/instances/legacy-0").text
-    module = body.partition("04 // Current attempt")[2].partition("</section>")[0]
+    module = body.partition("04 // Current attempt")[2].partition("</details>")[0]
     for label in (
         "Main context",
         "Usable Threshold",
@@ -1317,7 +1360,7 @@ def _inclusive_main_contract(*, cache_figure=_KEEP):
 
 def _cache_dd(body: str) -> str:
     """The cockpit 04 module's Cache hit rate value markup."""
-    module = body.partition("04 // Current attempt")[2].partition("</section>")[0]
+    module = body.partition("04 // Current attempt")[2].partition("</details>")[0]
     row = module.partition("<dt>Cache hit rate</dt>")[2]
     return row.partition("</div>")[0]
 

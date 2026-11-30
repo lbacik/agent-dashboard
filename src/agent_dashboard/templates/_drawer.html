@@ -18,9 +18,13 @@
    the telemetry column spans both rows on the right while the history column
    sits directly under the control column on the left; below 1050px the
    cockpit is one column in module order 01 to 06 (see style.css). Each
-   module is a `.vc-module` card with a mono `.vc-module-bar` title. Every
-   module renders in every state, so a number always names the same module
-   (03 Activity is a placeholder without a current attempt). #}
+   module is a collapsible `.vc-module` card: a `<details>` with a mono
+   `<summary class="vc-module-bar">` title and a stable
+   `data-persist="cockpit-NN"` key (the unsupported-schema variant reuses
+   the logical-module keys), so the collapsed state is remembered per module
+   (see drawer.js). Every module renders in every state, so a number always
+   names the same module (03 Activity is a placeholder without a current
+   attempt). #}
 {% macro fig(f) -%}
 <span class="figure">{{ f.text }}{% if f.basis and f.basis != f.text %} <span class="basis">{{ f.basis }}</span>{% endif %}</span>
 {%- endmacro %}
@@ -94,8 +98,8 @@
   <div class="vc-cockpit-grid">
   <div class="vc-cockpit-col" data-col="control">
   {% if row.state == "running" %}
-  <section class="drawer-section ctl vc-module" id="control-console-{{ ctl_slug }}" hx-preserve>
-    <h3 class="vc-module-bar">01 // Control console</h3>
+  <details class="drawer-section ctl vc-module" id="control-console-{{ ctl_slug }}" hx-preserve open data-persist="cockpit-01">
+    <summary class="vc-module-bar"><h3>01 // Control console</h3></summary>
     <div class="vc-module-body">
     <div class="ctl-feedback" id="ctl-feedback-{{ ctl_slug }}"></div>
     <div class="ctl-body" id="ctl-body-{{ ctl_slug }}"
@@ -105,17 +109,17 @@
       <p class="hint">Loading control…</p>
     </div>
     </div>
-  </section>
+  </details>
   {% else %}
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">01 // Control console</h3>
+  <details class="drawer-section vc-module" open data-persist="cockpit-01">
+    <summary class="vc-module-bar"><h3>01 // Control console</h3></summary>
     <div class="vc-module-body">
     <p class="hint">Control is offered only while the instance runs.</p>
     </div>
-  </section>
+  </details>
   {% endif %}
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">02 // Identity &amp; last attempt</h3>
+  <details class="drawer-section vc-module" open data-persist="cockpit-02">
+    <summary class="vc-module-bar"><h3>02 // Identity &amp; last attempt</h3></summary>
     <div class="vc-module-body">
     <h4>Identity &amp; Intake</h4>
     <dl class="facts">
@@ -157,14 +161,14 @@
     <p class="hint">none</p>
     {% endif %}
     </div>
-  </section>
+  </details>
   </div>
   <div class="vc-cockpit-col" data-col="telemetry">
   {% set activity_id = "activity-" ~ (row.name | replace(" ", "-") | replace(".", "-")) %}
   {% if c is not none and c.current is not none %}
   <div id="{{ activity_id }}" hx-preserve>
-    <details class="activity vc-module" open data-activity-group="activity">
-      <summary class="vc-module-bar"><span class="activity-label">03 // Activity</span> <span id="{{ activity_id }}-sum" class="activity-sum"></span></summary>
+    <details class="activity vc-module" open data-activity-group="activity" data-persist="cockpit-03">
+      <summary class="vc-module-bar"><h3 class="activity-label">03 // Activity</h3> <span id="{{ activity_id }}-sum" class="activity-sum"></span></summary>
       <div class="activity-body" data-scroll-key="activity-body"
            hx-get="/instances/{{ row.name | urlencode }}/activity" hx-trigger="load, sse:fleet[document.visibilityState === 'visible' && (!this.closest('details') || this.closest('details').open)]" hx-target="this" hx-swap="innerHTML">
         <p class="hint">Loading activity…</p>
@@ -172,15 +176,15 @@
     </details>
   </div>
   {% else %}
-  <section class="drawer-section vc-module" data-activity-idle>
-    <h3 class="vc-module-bar">03 // Activity</h3>
+  <details class="drawer-section vc-module" data-activity-idle open data-persist="cockpit-03">
+    <summary class="vc-module-bar"><h3>03 // Activity</h3></summary>
     <div class="vc-module-body">
     <p class="hint">No attempt in progress.</p>
     </div>
-  </section>
+  </details>
   {% endif %}
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">04 // Current attempt</h3>
+  <details class="drawer-section vc-module" open data-persist="cockpit-04">
+    <summary class="vc-module-bar"><h3>04 // Current attempt</h3></summary>
     <div class="vc-module-body">
     {% if c is none or c.current is none %}
     <p class="hint">No attempt in progress.</p>
@@ -272,21 +276,21 @@
     {% endif %}
     {% endif %}
     </div>
-  </section>
+  </details>
   </div>
   <div class="vc-cockpit-col" data-col="history">
   {% set slot_id = "stats-" ~ (row.name | replace(" ", "-") | replace(".", "-")) %}
-  <section class="drawer-section vc-module">
-  <h3 class="vc-module-bar">05 // Attempt statistics</h3>
+  <details class="drawer-section vc-module" open data-persist="cockpit-05">
+  <summary class="vc-module-bar"><h3>05 // Attempt statistics</h3></summary>
   <div class="vc-module-body">
   <div id="{{ slot_id }}" hx-preserve
        hx-get="/instances/{{ row.name | urlencode }}/stats" hx-trigger="load" hx-swap="innerHTML">
     <p class="hint"><a href="/instances/{{ row.name | urlencode }}/history">Attempt history</a> · Loading…</p>
   </div>
   </div>
-  </section>
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">06 // Recent events</h3>
+  </details>
+  <details class="drawer-section vc-module" open data-persist="cockpit-06">
+    <summary class="vc-module-bar"><h3>06 // Recent events</h3></summary>
     <div class="vc-module-body">
     {% if c is not none and c.events %}
     <ul class="events">
@@ -301,7 +305,7 @@
     {% if c is not none and c.truncated %}<p class="hint">Older events were trimmed (truncated snapshot).</p>{% endif %}
     {% endif %}
     </div>
-  </section>
+  </details>
   </div>
   </div>
   {% else %}
@@ -323,34 +327,34 @@
   </div>
   {% if d.unsupported_schema is not none %}
   <div class="vc-cockpit-grid">
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">01 // Current attempt</h3>
+  <details class="drawer-section vc-module" open data-persist="cockpit-04">
+    <summary class="vc-module-bar"><h3>01 // Current attempt</h3></summary>
     <div class="vc-module-body">
     <p class="hint">unsupported schema v{{ d.unsupported_schema }}: showing only the
     stable fields (repository, agent version).</p>
     </div>
-  </section>
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">02 // Control</h3>
+  </details>
+  <details class="drawer-section vc-module" open data-persist="cockpit-01">
+    <summary class="vc-module-bar"><h3>02 // Control</h3></summary>
     <div class="vc-module-body">
     <dl class="facts">
       <div><dt>Repository</dt><dd>{{ d.repository }}</dd></div>
       <div><dt>Agent version</dt><dd>{{ d.agent_version }}</dd></div>
     </dl>
     </div>
-  </section>
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">03 // Recent events</h3>
+  </details>
+  <details class="drawer-section vc-module" open data-persist="cockpit-06">
+    <summary class="vc-module-bar"><h3>03 // Recent events</h3></summary>
     <div class="vc-module-body">
     <p class="hint">unavailable</p>
     </div>
-  </section>
+  </details>
   </div>
   {% else %}
   <div class="vc-cockpit-grid">
   <div class="vc-cockpit-col" data-col="control">
-  <section class="drawer-section ctl vc-module" id="control-console-{{ ctl_slug }}" hx-preserve>
-    <h3 class="vc-module-bar">01 // Control console</h3>
+  <details class="drawer-section ctl vc-module" id="control-console-{{ ctl_slug }}" hx-preserve open data-persist="cockpit-01">
+    <summary class="vc-module-bar"><h3>01 // Control console</h3></summary>
     <div class="vc-module-body">
     <div class="ctl-feedback" id="ctl-feedback-{{ ctl_slug }}"></div>
     <div class="ctl-body" id="ctl-body-{{ ctl_slug }}"
@@ -360,9 +364,9 @@
       <p class="hint">Loading control…</p>
     </div>
     </div>
-  </section>
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">02 // Identity &amp; last attempt</h3>
+  </details>
+  <details class="drawer-section vc-module" open data-persist="cockpit-02">
+    <summary class="vc-module-bar"><h3>02 // Identity &amp; last attempt</h3></summary>
     <div class="vc-module-body">
     <h4>Identity &amp; Intake</h4>
     {% if d.control_state == "missing" %}
@@ -404,14 +408,14 @@
     <p class="hint">none</p>
     {% endif %}
     </div>
-  </section>
+  </details>
   </div>
   <div class="vc-cockpit-col" data-col="telemetry">
   {% set activity_id = "activity-" ~ (row.name | replace(" ", "-") | replace(".", "-")) %}
   {% if row.live_url %}
   <div id="{{ activity_id }}" hx-preserve>
-    <details class="activity vc-module" open data-activity-group="activity">
-      <summary class="vc-module-bar"><span class="activity-label">03 // Activity</span> <span id="{{ activity_id }}-sum" class="activity-sum"></span></summary>
+    <details class="activity vc-module" open data-activity-group="activity" data-persist="cockpit-03">
+      <summary class="vc-module-bar"><h3 class="activity-label">03 // Activity</h3> <span id="{{ activity_id }}-sum" class="activity-sum"></span></summary>
       <div class="activity-body" data-scroll-key="activity-body"
            hx-get="/instances/{{ row.name | urlencode }}/activity" hx-trigger="load, sse:fleet[document.visibilityState === 'visible' && (!this.closest('details') || this.closest('details').open)]" hx-target="this" hx-swap="innerHTML">
         <p class="hint">Loading activity…</p>
@@ -422,15 +426,15 @@
   {# Without a current Attempt log the module keeps its slot and number but
      neither polls nor preserves: the live widget above carries the
      `hx-preserve` id, so it swaps in fresh once an attempt starts. #}
-  <section class="drawer-section vc-module" data-activity-idle>
-    <h3 class="vc-module-bar">03 // Activity</h3>
+  <details class="drawer-section vc-module" data-activity-idle open data-persist="cockpit-03">
+    <summary class="vc-module-bar"><h3>03 // Activity</h3></summary>
     <div class="vc-module-body">
     <p class="hint">No attempt in progress.</p>
     </div>
-  </section>
+  </details>
   {% endif %}
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">04 // Current attempt</h3>
+  <details class="drawer-section vc-module" open data-persist="cockpit-04">
+    <summary class="vc-module-bar"><h3>04 // Current attempt</h3></summary>
     <div class="vc-module-body">
     {% if d.current_state != "active" %}
     <p class="hint">{% if d.current_state == "na" %}No current attempt (n/a){% else %}Current attempt unavailable{% endif %}</p>
@@ -505,21 +509,21 @@
     </dl>
     {% endif %}
     </div>
-  </section>
+  </details>
   </div>
   <div class="vc-cockpit-col" data-col="history">
   {% set slot_id = "stats-" ~ (row.name | replace(" ", "-") | replace(".", "-")) %}
-  <section class="drawer-section vc-module">
-  <h3 class="vc-module-bar">05 // Attempt statistics</h3>
+  <details class="drawer-section vc-module" open data-persist="cockpit-05">
+  <summary class="vc-module-bar"><h3>05 // Attempt statistics</h3></summary>
   <div class="vc-module-body">
   <div id="{{ slot_id }}" hx-preserve
        hx-get="/instances/{{ row.name | urlencode }}/stats" hx-trigger="load" hx-swap="innerHTML">
     <p class="hint"><a href="/instances/{{ row.name | urlencode }}/history">Attempt history</a> · Loading…</p>
   </div>
   </div>
-  </section>
-  <section class="drawer-section vc-module">
-    <h3 class="vc-module-bar">06 // Recent events</h3>
+  </details>
+  <details class="drawer-section vc-module" open data-persist="cockpit-06">
+    <summary class="vc-module-bar"><h3>06 // Recent events</h3></summary>
     <div class="vc-module-body">
     {% if d.events %}
     <ul class="events">
@@ -534,7 +538,7 @@
     {% if d.truncated %}<p class="hint">Older events were trimmed (truncated snapshot).</p>{% endif %}
     {% endif %}
     </div>
-  </section>
+  </details>
   </div>
   </div>
   {% endif %}

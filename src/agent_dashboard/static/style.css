@@ -940,6 +940,45 @@ tr.fleet-row:hover td { background: var(--hover); }
   text-transform: uppercase;
   color: var(--ink);
 }
+/* Every cockpit module collapses to its bar: the module is a
+   <details class="vc-module"> and the bar is its <summary>. The summary is
+   a flex row, so the browser drops its native disclosure marker and the
+   arrow is drawn here instead: the same right/down triangle as the Fleet
+   overview summary, in the same size and colour, turning open via rotation.
+   The open bar keeps its bottom border; a collapsed module is just its bar. */
+details.vc-module > summary.vc-module-bar {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  cursor: pointer;
+  list-style: none;
+}
+details.vc-module > summary.vc-module-bar::-webkit-details-marker {
+  display: none;
+}
+details.vc-module > summary.vc-module-bar::before {
+  content: "▸";
+  flex: none;
+  color: var(--ink);
+  font-size: 0.85rem;
+  line-height: 1;
+}
+details.vc-module[open] > summary.vc-module-bar::before {
+  transform: rotate(90deg);
+}
+details.vc-module[open] > summary.vc-module-bar {
+  border-bottom: 1px solid var(--line);
+}
+/* The module title stays a heading inside the bar. */
+details.vc-module > summary.vc-module-bar h3 {
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  min-width: 0;
+}
 .vc-module-body { padding: 0.7rem; min-width: 0; }
 .vc-module-body > h4:first-child { margin-top: 0; }
 /* Statistics render inside module 05, which supplies the card. */
@@ -1453,44 +1492,12 @@ tr.fleet-row.stripe-offline:hover td { background: var(--hover); }
 /* Drawer Activity widget: what the agent is doing right now. A fixed
    height with inner scrolling keeps the drawer height stable across
    refreshes; the collapsed summary still shows the live one-line state. */
-details.activity {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  margin-bottom: 1rem;
-  background: var(--card);
-}
-details.activity > summary {
-  cursor: pointer;
-  padding: 0.55rem 0.75rem;
-  font-size: 0.9rem;
-  display: flex;
-  gap: 0.5rem;
-  align-items: baseline;
-  list-style: none;
-}
-details.activity > summary::-webkit-details-marker {
-  display: none;
-}
-/* The summary is a flex row (label plus live state side by side), so the
-   browser drops its native disclosure marker. The arrow is drawn here
-   instead: the same right/down triangle as the Fleet overview summary,
-   in the same size and colour, turning open via rotation. */
-details.activity > summary::before {
-  content: "▸";
-  flex: none;
-  color: var(--ink);
-  font-size: 1rem;
-  line-height: 1;
-}
-details.activity[open] > summary::before {
-  transform: rotate(90deg);
-}
-details.activity[open] > summary { border-bottom: 1px solid var(--line); }
 /* In the cockpit the Activity widget is module 03: its summary is the
-   module bar and the module card supplies the border. */
+   module bar and the module card supplies the border. The disclosure arrow
+   comes from the shared `details.vc-module` rule above, so every module
+   draws the same marker. */
 details.activity.vc-module { margin: 0; }
 details.activity > summary.vc-module-bar { padding: 0.45rem 0.7rem; font-size: 0.72rem; align-items: center; }
-details.activity > summary.vc-module-bar::before { font-size: 0.85rem; }
 details.activity > summary.vc-module-bar .activity-label { font-size: inherit; color: var(--ink); }
 details.activity > summary.vc-module-bar .activity-sum {
   font-weight: 400;

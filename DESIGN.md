@@ -168,7 +168,13 @@ intact.
   status headline box, Logs/Live links and close. Below it three columns
   of numbered module cards (`.vc-module` + `.vc-module-bar`):
   01 Control console, 02 Identity & last attempt; 03 Activity,
-  04 Current attempt; 05 Attempt statistics, 06 Recent events. Above
+  04 Current attempt; 05 Attempt statistics, 06 Recent events. Every
+  module is collapsible: the card is a `<details>` whose bar is a
+  `<summary>` carrying the module title as a heading, every bar draws the
+  same disclosure arrow, and the collapsed/expanded state is remembered
+  per module (a stable `data-persist` key per logical module, shared
+  across units, paths and reloads) and re-applied before paint on every
+  live refresh. Above
   1360px the three columns sit side by side; with two tracks
   (1050–1360px) the telemetry column spans both rows on the right while
   the history column sits directly under the control column on the left

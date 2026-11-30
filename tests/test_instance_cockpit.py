@@ -381,7 +381,7 @@ def test_cockpit_idle_drawer_keeps_facts_without_live_links():
 def test_cockpit_idle_drawer_keeps_every_module_number():
     client = make_cockpit_client_for("snapshot-idle-with-last-finished.json")
     body = client.get("/instances/work").text
-    titles = re.findall(r'class="vc-module-bar">(?:<span class="activity-label">)?([^<]+)<', body)
+    titles = re.findall(r"<h3[^>]*>(\d\d // [^<]+)</h3>", body)
     assert [t.partition(" //")[0] for t in titles] == ["01", "02", "03", "04", "05", "06"]
     # The idle Activity slot is a static placeholder: no polling and no
     # hx-preserve id that would pin it once an attempt starts.
@@ -517,7 +517,7 @@ def test_attention_rank_title_covers_every_rank():
 def test_cockpit_modules_are_numbered_cards_in_order():
     client = make_live_cockpit_client()
     body = client.get("/instances/work").text
-    titles = re.findall(r'class="vc-module-bar">(?:<span class="activity-label">)?([^<]+)<', body)
+    titles = re.findall(r"<h3[^>]*>(\d\d // [^<]+)</h3>", body)
     assert titles == [
         "01 // Control console",
         "02 // Identity &amp; last attempt",

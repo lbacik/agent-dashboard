@@ -527,6 +527,35 @@ def test_contract_cockpit_grid_has_three_columns_in_order():
     assert grid.index('data-col="telemetry"') < grid.index('data-col="history"')
 
 
+def test_contract_cockpit_modules_are_collapsible_with_stable_keys():
+    """The contract cockpit collapses every module with the legacy keys.
+
+    01–06 render as `<details class="vc-module" data-persist="cockpit-NN">`
+    with a `<summary class="vc-module-bar">` carrying the module title as a
+    heading; an idle contract instance keeps the same keys with the idle
+    03 Activity placeholder sharing the live Activity key.
+    """
+    for fixture in ("status-active", "status-idle"):
+        client = _replay_client([_result(fixture)], now=time.time())
+        body = client.get("/instances/web-0").text
+        for key, title in (
+            ("cockpit-01", "01 // Control console"),
+            ("cockpit-02", "02 // Identity &amp; last attempt"),
+            ("cockpit-03", "03 // Activity"),
+            ("cockpit-04", "04 // Current attempt"),
+            ("cockpit-05", "05 // Attempt statistics"),
+            ("cockpit-06", "06 // Recent events"),
+        ):
+            module = body.partition(f'data-persist="{key}"')[2].partition(
+                "</details>"
+            )[0]
+            assert module, (fixture, key)
+            assert "<summary" in module and "vc-module-bar" in module, (fixture, key)
+            assert title in module, (fixture, key, title)
+        assert body.count('data-persist="cockpit-') == 6, fixture
+        assert "<section" not in body, fixture
+
+
 def test_drawer_draining_headline_prefers_pending_stop():
     client = _replay_client([_result("status-draining")], now=time.time())
     assert "Stop requested" in client.get("/instances/web-0").text
