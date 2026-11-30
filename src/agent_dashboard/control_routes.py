@@ -22,13 +22,6 @@ from fastapi import Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
-from .agentctl_reply import (
-    ControlReply,
-    parse_command_reply,
-    parse_control_reply,
-    reply_for_exception,
-    supports_expect_repo,
-)
 from .contract_reply import (
     AMBIGUOUS as CONTRACT_AMBIGUOUS,
 )
@@ -62,21 +55,16 @@ from .contract_status import (
 from .control import (
     ACTION_COMMANDS,
     ACTION_LABELS,
+    CONTRACT_ACTION_ORDER,
     CONTRACT_CAPABILITY_FOR_ACTION,
     GONE_BODY,
-    MISSING,
-    TERMINAL_TITLES,
-    TERMINAL_TONES,
     VIEWER_REASON,
+    ControlAvailability,
     ControlMode,
     FollowResult,
-    command_timeline,
     contract_availability,
-    control_availability,
     control_slug,
-    follow_command,
     request_control_mode,
-    timeline_summary,
 )
 from .control_audit import (
     append_entry,
@@ -88,20 +76,15 @@ from .control_audit import (
 )
 from .gateway import (
     CONTRACT_CONTROL_ACTIONS,
-    CONTROL_ACTIONS,
     ControlBusyError,
     ControlTimeoutError,
     DockerNotAvailableError,
     argv_contract_exec,
     argv_contract_mutation,
-    argv_control,
     validate_container_id,
     validate_contract_n,
-    validate_control_action,
     validate_control_issue,
-    validate_control_n,
     validate_expect_repo,
-    validate_request_id,
 )
 
 #: Fragment text when the Origin check refuses a POST control route.
@@ -130,19 +113,17 @@ BUSY_MESSAGE = (
 #: Note appended to a card whose outcome audit entry could not be written.
 OUTCOME_WRITE_NOTE = "The Control audit outcome entry could not be written."
 
-#: Outcome unknown card body (spec 8.4).
-UNKNOWN_BODY = "No reply from the agent. The command may or may not have been applied."
-
 #: Usage-error Not sent card body and audit error (spec 8.4).
 USAGE_ERROR_BODY = (
     "The agent's agentctl did not accept the dashboard's arguments; "
     "nothing was sent. This is a dashboard bug or a version mismatch."
 )
 
-#: Not recorded card body (spec 8.4): the command was never committed.
-NOT_RECORDED_BODY = (
-    "Not recorded: the command was not applied. "
-    "Retry with the same request ID to send it."
+#: 404 fragment when Control is requested for a row without the contract
+#: label (ADR 0018): the unsupported row has no Control actions, including
+#: through direct URLs.
+UNSUPPORTED_CONTROL_MESSAGE = (
+    "Unsupported instance: no contract label, so it has no Control actions."
 )
 
 
@@ -218,74 +199,6 @@ def track_url_for(
     return f"/instances/{quote(name, safe='')}/control/track?{urlencode(params)}"
 
 
-def _validate_track(query: dict[str, str]) -> tuple[dict | None, str | None]:
-    """Validate the ``track`` query parameters (the card's values).
-
-    Returns ``(values, None)`` with the parsed action, parameter, container
-    ID, repository, request ID and sequence (none when the accepted reply
-    named none), or ``(None, message)`` with the first failure. A failure
-    answers 422 and never reaches the snapshot.
-    """
-    action_raw = query.get("action", "")
-    try:
-        action = validate_control_action(action_raw)
-    except ValueError:
-        return None, (
-            f"Invalid action: {action_raw!r} "
-            "(expected one of stop, stop_after, resume, handoff, next_issue)."
-        )
-    n_value: int | None = None
-    issue_value: int | None = None
-    if action == "stop_after":
-        try:
-            n_value = validate_control_n(query.get("n", ""))
-        except ValueError:
-            return None, (
-                f"Invalid attempts before stopping: {query.get('n', '')!r} "
-                "(expected 1–99)."
-            )
-    elif action == "next_issue":
-        try:
-            issue_value = validate_control_issue(query.get("issue", ""))
-        except ValueError:
-            return None, (
-                f"Invalid issue number: {query.get('issue', '')!r} "
-                "(expected 1–2147483647)."
-            )
-    try:
-        container_id = validate_container_id(query.get("container_id", ""))
-    except ValueError:
-        return None, f"Invalid container ID: {query.get('container_id', '')!r}."
-    try:
-        request_id = validate_request_id(query.get("request_id", ""))
-    except ValueError:
-        return None, (
-            f"Invalid request ID: {query.get('request_id', '')!r} "
-            "(expected dash- plus 16 hex characters)."
-        )
-    raw_sequence = query.get("sequence", "")
-    sequence: int | None = None
-    if raw_sequence not in ("", None):
-        try:
-            sequence = int(str(raw_sequence))
-        except (TypeError, ValueError):
-            return None, f"Invalid sequence: {raw_sequence!r} (expected an integer)."
-        if sequence < 0:
-            return None, f"Invalid sequence: {raw_sequence!r} (expected an integer)."
-    return (
-        {
-            "action": action,
-            "n_value": n_value,
-            "issue_value": issue_value,
-            "container_id": container_id,
-            "repository": query.get("repository", ""),
-            "request_id": request_id,
-            "sequence": sequence,
-        },
-        None,
-    )
-
-
 def follow_card(
     templates: Jinja2Templates,
     name: str,
@@ -356,91 +269,6 @@ def follow_card(
     )
 
 
-def _validate_submit(form: dict[str, str]) -> tuple[dict | None, str | None]:
-    """Validate every submit field, including the request ID format.
-
-    Returns ``(values, None)`` with the parsed action, parameter, container
-    ID, repository, request ID, retry flag, params and human command, or
-    ``(None, message)`` with the first failure in field order. A failure
-    answers 422 with a Refused card and a ``refused``/``validation`` entry;
-    it never reaches argv.
-    """
-    action_raw = form.get("action", "")
-    n_raw = form.get("n", "")
-    issue_raw = form.get("issue", "")
-    container_raw = form.get("container_id", "")
-    repository_raw = form.get("repository", "")
-    request_id_raw = form.get("request_id", "")
-    retry_raw = form.get("retry", "")
-    try:
-        action = validate_control_action(action_raw)
-    except ValueError:
-        return None, (
-            f"Invalid action: {action_raw!r} "
-            "(expected one of stop, stop_after, resume, handoff, next_issue)."
-        )
-    n_value: int | None = None
-    issue_value: int | None = None
-    if action == "stop_after":
-        try:
-            n_value = validate_control_n(n_raw)
-        except ValueError:
-            return None, (
-                f"Invalid attempts before stopping: {n_raw!r} (expected 1–99)."
-            )
-    elif action == "next_issue":
-        try:
-            issue_value = validate_control_issue(issue_raw)
-        except ValueError:
-            return None, (
-                f"Invalid issue number: {issue_raw!r} (expected 1–2147483647)."
-            )
-    elif n_raw or issue_raw:
-        return None, f"Action {action!r} takes no parameter."
-    try:
-        container_id = validate_container_id(container_raw)
-    except ValueError:
-        return None, f"Invalid container ID: {container_raw!r}."
-    try:
-        repository = validate_expect_repo(repository_raw)
-    except ValueError:
-        return None, f"Invalid repository: {repository_raw!r} (expected owner/name)."
-    try:
-        request_id = validate_request_id(request_id_raw)
-    except ValueError:
-        return None, (
-            f"Invalid request ID: {request_id_raw!r} "
-            "(expected dash- plus 16 hex characters)."
-        )
-    if retry_raw in ("", None):
-        retry = False
-    elif retry_raw == "1":
-        retry = True
-    else:
-        return None, f"Invalid retry flag: {retry_raw!r} (expected 1)."
-    params: dict[str, int] = {}
-    if action == "stop_after":
-        assert n_value is not None
-        params = {"n": n_value}
-    elif action == "next_issue":
-        assert issue_value is not None
-        params = {"issue": issue_value}
-    return (
-        {
-            "action": action,
-            "n_value": n_value,
-            "issue_value": issue_value,
-            "container_id": container_id,
-            "repository": repository,
-            "request_id": request_id,
-            "retry": retry,
-            "params": params,
-            "command": _display_command(action, n=n_value, issue=issue_value),
-        },
-        None,
-    )
-
-
 def _operator_name(request: Request) -> str | None:
     """The audit's ``operator``: the account name in LAN mode, null outside (7.3).
 
@@ -481,22 +309,41 @@ def _request_mode(request: Request, mode: ControlMode) -> ControlMode:
     )
 
 
+def _is_contract_row(row) -> bool:
+    """Whether the fleet row carries a contract snapshot (ADR 0018).
+
+    Rows without the contract label have no Control actions, including
+    through direct URLs.
+    """
+    return getattr(row, "contract", None) is not None
+
+
+def _unsupported_refused(request, name: str, row, *, action: str | None) -> dict:
+    """One ``refused`` entry for a Control POST on an unsupported row."""
+    return refused_entry(
+        instance=name,
+        reason="unsupported",
+        error=UNSUPPORTED_CONTROL_MESSAGE,
+        **_audit_identity(request),
+        container_id=None,
+        expected_repository=None,
+        action=action,
+        params={},
+        command=action or "",
+        agent_version=None,
+        **_audit_path(row),
+    )
+
+
 def _row_availability(row, request: Request):
     """The console view model for one fleet row and the signed-in Operator."""
     mode = _request_mode(request, request.app.state.control_mode)
-    if getattr(row, "path", "legacy") == "contract":
-        contract = getattr(row, "contract", None)
-        capabilities = getattr(contract, "capabilities", ())
-        return contract_availability(
-            reach=row.reach, mode=mode, capabilities=capabilities
-        )
-    control = MISSING if row.control_raw_missing else row.control_raw
-    return control_availability(
-        reach=row.reach,
-        control=control,
-        mode=mode,
-        control_stale=bool(row.detail is not None and row.detail.control_stale),
-        control_age_text=row.control_age_text,
+    if not _is_contract_row(row):
+        return ControlAvailability(unavailable=UNSUPPORTED_CONTROL_MESSAGE)
+    contract = getattr(row, "contract", None)
+    capabilities = getattr(contract, "capabilities", ())
+    return contract_availability(
+        reach=row.reach, mode=mode, capabilities=capabilities
     )
 
 
@@ -511,12 +358,9 @@ def _contract_repository(row) -> str | None:
 
 def _row_commands(row) -> tuple:
     """The timeline entries for one fleet row (latest good snapshot only)."""
-    if getattr(row, "path", "legacy") == "contract":
-        contract = getattr(row, "contract", None)
-        commands = getattr(contract, "commands", None)
-        return tuple(commands) if commands else ()
-    control = None if row.control_raw_missing else row.control_raw
-    return command_timeline(control)
+    contract = getattr(row, "contract", None)
+    commands = getattr(contract, "commands", None)
+    return tuple(commands) if commands else ()
 
 
 #: Card titles and tones per contract Command Record Acknowledgement.
@@ -604,10 +448,7 @@ def check_protection(request: Request, mode: ControlMode) -> tuple[str, str] | N
 
 def _agent_version(row) -> str | None:
     """The row's agent version, or none when the snapshot never named one."""
-    if getattr(row, "path", "legacy") == "contract":
-        detail = getattr(row, "contract", None)
-    else:
-        detail = getattr(row, "detail", None)
+    detail = getattr(row, "contract", None)
     version = getattr(detail, "agent_version", None)
     if isinstance(version, str) and version and version != "unavailable":
         return version
@@ -820,8 +661,8 @@ async def _review_contract(request, name, row, templates, form, action_raw):
                 )
         # The composer submits every action's parameter input (only the
         # chosen one shows), so a parameter of another action is ignored
-        # here, as on the legacy path. The confirmation carries only the
-        # chosen action's parameter; submit stays strict.
+        # here. The confirmation carries only the chosen action's
+        # parameter; submit stays strict.
 
     def composer_error(message: str, status: int):
         _write_refused(
@@ -992,8 +833,6 @@ def _contract_offered_actions(contract) -> list[str]:
     capability in ``identity.capabilities``. Anything else (including
     recovery and errors-reset operations) is never offered.
     """
-    from .control import CONTRACT_ACTION_ORDER
-
     raw = getattr(contract, "capabilities", ())
     if isinstance(raw, (list, tuple, set, frozenset)):
         advertised = {cap for cap in raw if isinstance(cap, str)}
@@ -1813,13 +1652,10 @@ async def _status_contract(request, name: str, row, templates, form, gateway):
 
 
 def _composer_context_for(request, name: str, row) -> dict:
-    """The shared template context for every composer render (any path)."""
+    """The shared template context for every composer render."""
     availability = _row_availability(row, request)
     commands = _row_commands(row)
-    if getattr(row, "path", "legacy") == "contract":
-        commands_summary = contract_timeline_summary(commands)
-    else:
-        commands_summary = timeline_summary(commands)
+    commands_summary = contract_timeline_summary(commands)
     return {
         "name": name,
         "slug": control_slug(name),
@@ -1835,15 +1671,6 @@ def _composer_context_for(request, name: str, row) -> dict:
         "commands_summary": commands_summary,
         "ACTION_COMMANDS": dict(ACTION_COMMANDS),
     }
-
-
-def _repository(row) -> str | None:
-    """The row's repository, or none when the snapshot never named one."""
-    detail = getattr(row, "detail", None)
-    repository = getattr(detail, "repository", None)
-    if isinstance(repository, str) and repository and repository != "unavailable":
-        return repository
-    return None
 
 
 def _display_command(action: str, *, n: int | None = None, issue: int | None = None) -> str:
@@ -1888,12 +1715,20 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 {"name": name, "slug": control_slug(name), "error": "instance not found"},
                 status_code=404,
             )
+        if not _is_contract_row(row):
+            return templates.TemplateResponse(
+                request,
+                "_control.html",
+                {
+                    "name": name,
+                    "slug": control_slug(name),
+                    "error": UNSUPPORTED_CONTROL_MESSAGE,
+                },
+                status_code=404,
+            )
         availability = _row_availability(row, request)
         commands = _row_commands(row)
-        if getattr(row, "path", "legacy") == "contract":
-            commands_summary = contract_timeline_summary(commands)
-        else:
-            commands_summary = timeline_summary(commands)
+        commands_summary = contract_timeline_summary(commands)
         return templates.TemplateResponse(
             request,
             "_control.html",
@@ -1933,11 +1768,19 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 {"name": name, "slug": control_slug(name), "error": "instance not found"},
                 status_code=404,
             )
+        if not _is_contract_row(row):
+            return templates.TemplateResponse(
+                request,
+                "_control.html",
+                {
+                    "name": name,
+                    "slug": control_slug(name),
+                    "error": UNSUPPORTED_CONTROL_MESSAGE,
+                },
+                status_code=404,
+            )
         commands = _row_commands(row)
-        if getattr(row, "path", "legacy") == "contract":
-            commands_summary = contract_timeline_summary(commands)
-        else:
-            commands_summary = timeline_summary(commands)
+        commands_summary = contract_timeline_summary(commands)
         return templates.TemplateResponse(
             request,
             "_control_commands.html",
@@ -1948,29 +1791,6 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 "commands_summary": commands_summary,
             },
         )
-
-    def _composer_context(row, name: str, availability) -> dict:
-        """The shared template context for every composer render."""
-        commands = _row_commands(row)
-        if getattr(row, "path", "legacy") == "contract":
-            commands_summary = contract_timeline_summary(commands)
-        else:
-            commands_summary = timeline_summary(commands)
-        return {
-            "name": name,
-            "slug": control_slug(name),
-            "av": availability,
-            "error": None,
-            "review_error": None,
-            "entered_action": None,
-            "entered_n": None,
-            "entered_issue": None,
-            "review_url": f"/instances/{quote(name, safe='')}/control/review",
-            "commands_url": f"/instances/{quote(name, safe='')}/control/commands",
-            "commands": commands,
-            "commands_summary": commands_summary,
-            "ACTION_COMMANDS": dict(ACTION_COMMANDS),
-        }
 
     @app.post("/instances/{name}/control/review", response_class=HTMLResponse)
     async def instance_control_review(request: Request, name: str) -> Response:
@@ -1993,10 +1813,10 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
 
         form = parse_form(await request.body())
         action_raw = form.get("action", "")
-        n_raw = form.get("n", "")
-        issue_raw = form.get("issue", "")
         candidate_action = (
-            action_raw if isinstance(action_raw, str) and action_raw in CONTROL_ACTIONS else None
+            action_raw
+            if isinstance(action_raw, str) and action_raw in CONTRACT_CONTROL_ACTIONS
+            else None
         )
 
         protection = check_protection(request, mode)
@@ -2035,174 +1855,31 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 status_code=404,
             )
 
-        if getattr(row, "path", "legacy") == "contract":
-            return await _review_contract(
-                request, name, row, templates, form, action_raw
-            )
-
-        # Validation of action, n, issue (422).
-        action: str | None = None
-        n_value: int | None = None
-        issue_value: int | None = None
-        validation_message: str | None = None
-        try:
-            action = validate_control_action(action_raw)
-        except ValueError:
-            validation_message = (
-                f"Invalid action: {action_raw!r} "
-                "(expected one of stop, stop_after, resume, handoff, next_issue)."
-            )
-        if validation_message is None and action == "stop_after":
-            try:
-                n_value = validate_control_n(n_raw)
-            except ValueError:
-                validation_message = (
-                    f"Invalid attempts before stopping: {n_raw!r} (expected 1–99)."
-                )
-        if validation_message is None and action == "next_issue":
-            try:
-                issue_value = validate_control_issue(issue_raw)
-            except ValueError:
-                validation_message = (
-                    f"Invalid issue number: {issue_raw!r} (expected 1–2147483647)."
-                )
-        if validation_message is not None:
+        if not _is_contract_row(row):
             _write_refused(
-                refused_entry(
-                    instance=name,
-                    reason="validation",
-                    error=validation_message,
-                    **_audit_identity(request),
-                    container_id=None,
-                    expected_repository=None,
-                    action=candidate_action,
-                    params={},
-                    command="",
-                    agent_version=_agent_version(row),
-                )
+                _unsupported_refused(request, name, row, action=candidate_action)
             )
-            context = _composer_context(row, name, _row_availability(row, request))
-            context["review_error"] = validation_message
-            context["entered_action"] = candidate_action
-            context["entered_n"] = n_raw
-            context["entered_issue"] = issue_raw
-            return templates.TemplateResponse(request, "_control.html", context, status_code=422)
-
-        assert action is not None
-        params: dict[str, int] = {}
-        if action == "stop_after":
-            assert n_value is not None
-            params = {"n": n_value}
-        elif action == "next_issue":
-            assert issue_value is not None
-            params = {"issue": issue_value}
-        command = _display_command(action, n=n_value, issue=issue_value)
-
-        # The instance's controls available (403, console line).
-        availability = _row_availability(row, request)
-        if availability.unavailable is not None:
-            error = f"Controls unavailable: {availability.unavailable}"
-            _write_refused(
-                refused_entry(
-                    instance=name,
-                    reason="action_unavailable",
-                    error=error,
-                    **_audit_identity(request),
-                    container_id=None,
-                    expected_repository=None,
-                    action=action,
-                    params=params,
-                    command=command,
-                    agent_version=_agent_version(row),
-                )
-            )
-            context = _composer_context(row, name, availability)
-            return templates.TemplateResponse(
-                request, "_control.html", context, status_code=403
+            return HTMLResponse(
+                f'<p class="ctl-error">{UNSUPPORTED_CONTROL_MESSAGE}</p>',
+                status_code=404,
             )
 
-        # The action enabled (409: the composer with the disabled reason).
-        selected = next((a for a in availability.actions if a.key == action), None)
-        if selected is not None and not selected.enabled:
-            label = ACTION_LABELS.get(action, action)
-            error = f"{label} is unavailable: {selected.reason}"
-            _write_refused(
-                refused_entry(
-                    instance=name,
-                    reason="action_unavailable",
-                    error=error,
-                    **_audit_identity(request),
-                    container_id=None,
-                    expected_repository=None,
-                    action=action,
-                    params=params,
-                    command=command,
-                    agent_version=_agent_version(row),
-                )
-            )
-            context = _composer_context(row, name, availability)
-            context["review_error"] = error
-            context["entered_action"] = action
-            context["entered_n"] = n_raw
-            context["entered_issue"] = issue_raw
-            return templates.TemplateResponse(request, "_control.html", context, status_code=409)
-
-        # 200: the confirmation. No audit entry; nothing is sent yet.
-        repository = _repository(row)
-        agent_version = _agent_version(row)
-        expect_repo: str | None = None
-        if repository is not None and supports_expect_repo(agent_version):
-            try:
-                expect_repo = validate_expect_repo(repository)
-            except ValueError:
-                expect_repo = None
-        request_id = "dash-" + secrets.token_hex(8)
-        argv = argv_control(
-            row.container_id,
-            action,
-            request_id=request_id,
-            n=n_value,
-            issue=issue_value,
-            expect_repo=expect_repo,
-        )
-        tone = "danger" if action in DANGER_ACTIONS else "primary"
-        return templates.TemplateResponse(
-            request,
-            "_control_confirm.html",
-            {
-                "name": name,
-                "slug": control_slug(name),
-                "action": action,
-                "action_label": ACTION_LABELS.get(action, action),
-                "display_command": command,
-                "argv_text": " ".join(argv),
-                "request_id": request_id,
-                "container_id": row.container_id,
-                "repository": repository or "unavailable",
-                "expect_repo": expect_repo,
-                "n_value": n_raw if action == "stop_after" else None,
-                "issue_value": issue_raw if action == "next_issue" else None,
-                "tone": tone,
-                "submit_url": f"/instances/{quote(name, safe='')}/control/submit",
-                "console_url": f"/instances/{quote(name, safe='')}/control",
-            },
-            status_code=200,
-        )
+        return await _review_contract(request, name, row, templates, form, action_raw)
 
     @app.post("/instances/{name}/control/submit", response_class=HTMLResponse)
     async def instance_control_submit(request: Request, name: str) -> Response:
         """The Control action: one feedback card (spec 6.3 submit).
 
         Request protection, then validation of every field including the
-        request ID format (422, Refused card), then target binding (409,
+        contract request ID (422, Refused card), then target binding (409,
         section 5.3), then the ``submitted`` Control audit entry (on write
-        failure, 503 Not sent card, no exec), then ``gateway.control`` (a
-        busy error gives 409 with the busy message, recorded as the
-        outcome ``refused``/``busy``), then reply parsing, then the
-        outcome entry, then 200 with the feedback card. The composer and
-        the timeline summary come back out of band. A Retry posts here
-        with the card's fields and ``retry=1`` and goes through every
-        check again. No path returns a 500.
+        failure, 503 Not sent card, no exec), then
+        ``gateway.contract_mutation`` (a busy error gives 409 with the busy
+        message, recorded as the outcome ``refused``/``busy``), then reply
+        parsing, then the outcome entry, then 200 with the feedback card.
+        The composer and the timeline summary come back out of band. A
+        Retry posts here with the card's fields and ``retry=1`` and goes
+        through every check again. No path returns a 500.
         """
         fleet = request.app.state.fleet
         cfg = request.app.state.settings
@@ -2215,56 +1892,14 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
         form = parse_form(await request.body())
         action_raw = form.get("action", "")
         candidate_action = (
-            action_raw if isinstance(action_raw, str) and action_raw in CONTROL_ACTIONS else None
+            action_raw
+            if isinstance(action_raw, str) and action_raw in CONTRACT_CONTROL_ACTIONS
+            else None
         )
 
         def body_oob() -> str:
             """The composer plus timeline summary out of band."""
-            context = _composer_context(row, name, _row_availability(row, request))
-            context["slug"] = control_slug(name)
-            return templates.get_template("_control_body_oob.html").render(context)
-
-        def card(
-            *,
-            command: str,
-            tone: str,
-            title: str,
-            body: str,
-            request_id: str | None,
-            sequence: int | None = None,
-            note: str | None = None,
-            outcome_note: str | None = None,
-            progress: str | None = None,
-            track_url: str | None = None,
-            retry_fields: dict | None = None,
-            status_fields: dict | None = None,
-        ) -> str:
-            """One feedback card fragment (agent text goes through autoescape)."""
-            return render_card(
-                templates,
-                command=command,
-                tone=tone,
-                title=title,
-                body=body,
-                request_id=request_id,
-                sequence=sequence,
-                note=note,
-                outcome_note=outcome_note,
-                progress=progress,
-                track_url=track_url,
-                retry_fields=retry_fields,
-                status_fields=status_fields,
-            )
-
-        def refused_card(message: str, *, request_id: str | None, command: str) -> str:
-            """A Refused card for a 403/409/422 submit refusal."""
-            return card(
-                command=command,
-                tone="error",
-                title="Refused",
-                body=message,
-                request_id=request_id,
-            )
+            return _contract_body_oob(request, templates, name, row)
 
         protection = check_protection(request, mode)
         if protection is not None:
@@ -2290,10 +1925,13 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
             )
             oob = body_oob() if row is not None else ""
             return HTMLResponse(
-                refused_card(
-                    fragment,
-                    request_id=None,
+                render_card(
+                    templates,
                     command=candidate_action or action_raw,
+                    tone="error",
+                    title="Refused",
+                    body=fragment,
+                    request_id=None,
                 )
                 + oob,
                 status_code=403,
@@ -2307,370 +1945,16 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 status_code=404,
             )
 
-        if getattr(row, "path", "legacy") == "contract":
-            return await _submit_contract(request, name, row, templates, form, gateway)
-
-        values, validation_message = _validate_submit(form)
-        if values is None:
-            assert validation_message is not None
-            try:
-                audit_request_id: str | None = validate_request_id(
-                    form.get("request_id", "")
-                )
-            except ValueError:
-                audit_request_id = None
+        if not _is_contract_row(row):
             _write_refused(
-                refused_entry(
-                    instance=name,
-                    reason="validation",
-                    error=validation_message,
-                    **_audit_identity(request),
-                    request_id=audit_request_id,
-                    container_id=form.get("container_id", ""),
-                    expected_repository=form.get("repository", ""),
-                    action=candidate_action,
-                    params={},
-                    command=candidate_action or "",
-                    agent_version=_agent_version(row),
-                    retry=form.get("retry", "") == "1",
-                )
+                _unsupported_refused(request, name, row, action=candidate_action)
             )
             return HTMLResponse(
-                refused_card(
-                    validation_message,
-                    request_id=audit_request_id,
-                    command=candidate_action or action_raw,
-                )
-                + body_oob(),
-                status_code=422,
+                f'<p class="ctl-error">{UNSUPPORTED_CONTROL_MESSAGE}</p>',
+                status_code=404,
             )
 
-        action = values["action"]
-        n_value = values["n_value"]
-        issue_value = values["issue_value"]
-        container_id = values["container_id"]
-        repository = values["repository"]
-        request_id = values["request_id"]
-        retry = values["retry"]
-        params = values["params"]
-        command = values["command"]
-
-        # Target binding (spec 5.3): the fleet still lists the name with the
-        # same container ID, Reach is live recomputed server-side, and the
-        # latest good snapshot's repository equals the form's.
-        if (
-            row.container_id != container_id
-            or row.reach != "live"
-            or _repository(row) != repository
-        ):
-            _write_refused(
-                refused_entry(
-                    instance=name,
-                    reason="stale_binding",
-                    error=STALE_BINDING_MESSAGE,
-                    **_audit_identity(request),
-                    request_id=request_id,
-                    container_id=container_id,
-                    expected_repository=repository,
-                    action=action,
-                    params=params,
-                    command=command,
-                    agent_version=_agent_version(row),
-                    retry=retry,
-                )
-            )
-            return HTMLResponse(
-                refused_card(
-                    STALE_BINDING_MESSAGE, request_id=request_id, command=command
-                )
-                + body_oob(),
-                status_code=409,
-            )
-
-        # `--expect-repo` only when the version table allows it; the audit
-        # records whether it was passed.
-        agent_version = _agent_version(row)
-        expect_repo: str | None = None
-        if supports_expect_repo(agent_version):
-            try:
-                expect_repo = validate_expect_repo(repository)
-            except ValueError:
-                expect_repo = None
-        common = {
-            "instance": name,
-            **_audit_identity(request),
-            "request_id": request_id,
-            "container_id": container_id,
-            "expected_repository": repository,
-            "action": action,
-            "params": params,
-            "command": command,
-            "agent_version": agent_version,
-            "expect_repo_guard": expect_repo is not None,
-            "retry": retry,
-        }
-
-        # Fast-path busy check (spec 6.3): another control exec already in
-        # flight refuses before the `submitted` entry, so the normal busy
-        # path leaves no `submitted`-without-exec pair. The post-`submitted`
-        # race below remains for an exec that loses the slot afterwards.
-        in_flight = getattr(gateway, "control_in_flight", None)
-        if callable(in_flight):
-            try:
-                claimed = bool(in_flight(row.container_id))
-            except Exception:  # noqa: BLE001 - a broken probe never refuses
-                claimed = False
-            if claimed:
-                _write_refused(
-                    refused_entry(
-                        instance=name,
-                        reason="busy",
-                        error=BUSY_MESSAGE,
-                        **_audit_identity(request),
-                        request_id=request_id,
-                        container_id=container_id,
-                        expected_repository=repository,
-                        action=action,
-                        params=params,
-                        command=command,
-                        agent_version=agent_version,
-                        expect_repo_guard=expect_repo is not None,
-                        retry=retry,
-                    )
-                )
-                return HTMLResponse(
-                    refused_card(BUSY_MESSAGE, request_id=request_id, command=command)
-                    + body_oob(),
-                    status_code=409,
-                )
-
-        # The `submitted` entry comes before `docker exec`; a failing write
-        # means the command is not sent (503, Not sent card, no exec).
-        try:
-            append_entry(submitted_entry(**common))
-        except Exception as exc:  # noqa: BLE001 - fail closed, report the card
-            print(f"control-audit submitted write failed: {exc}", file=sys.stderr)
-            oob_path = audit_path().parent
-            return HTMLResponse(
-                card(
-                    command=command,
-                    tone="error",
-                    title="Not sent",
-                    body=(
-                        "The Control audit could not be written, so the command "
-                        f"was not sent. Check the dashboard's state directory ({oob_path})."
-                    ),
-                    request_id=request_id,
-                )
-                + body_oob(),
-                status_code=503,
-            )
-
-        # The gateway exec. A busy slot raises at once (409, recorded as
-        # the outcome `refused`/`busy`); timeout and missing Docker map to
-        # a reply kind. Anything else is an unknown outcome, never a 500.
-        started = time.perf_counter()
-        duration_ms: int | None = None
-        reply: ControlReply | None = None
-        try:
-            exec_result = await gateway.control(
-                row.container_id,
-                action,
-                request_id=request_id,
-                n=n_value,
-                issue=issue_value,
-                expect_repo=expect_repo,
-            )
-        except ControlBusyError:
-            try:
-                append_entry(
-                    outcome_entry(
-                        **common, outcome="refused", reason="busy", error=BUSY_MESSAGE
-                    )
-                )
-            except Exception as exc:  # noqa: BLE001 - the refusal still stands
-                print(
-                    f"control-audit outcome write failed (busy): {exc}",
-                    file=sys.stderr,
-                )
-            return HTMLResponse(
-                refused_card(BUSY_MESSAGE, request_id=request_id, command=command)
-                + body_oob(),
-                status_code=409,
-            )
-        except (ControlTimeoutError, DockerNotAvailableError) as exc:
-            duration_ms = int((time.perf_counter() - started) * 1000)
-            reply = reply_for_exception(exc)
-        except Exception as exc:  # noqa: BLE001 - no path returns a 500
-            duration_ms = int((time.perf_counter() - started) * 1000)
-            reply = ControlReply(
-                kind="unknown",
-                reason=str(exc)[:2000] or "control exec failed",
-                exit_code=None,
-            )
-        else:
-            duration_ms = int((time.perf_counter() - started) * 1000)
-            try:
-                reply = parse_control_reply(
-                    exec_result, expected_repository=repository
-                )
-            except Exception as exc:  # noqa: BLE001 - the parser never raises
-                code = getattr(exec_result, "returncode", None)
-                reply = ControlReply(
-                    kind="unknown",
-                    reason=str(exc)[:2000] or "control exec failed",
-                    exit_code=code if isinstance(code, int) else None,
-                )
-        assert reply is not None
-
-        if reply.kind == "accepted":
-            outcome_name = "accepted"
-            error: str | None = None
-        elif reply.kind == "rejected":
-            outcome_name = "rejected"
-            error = reply.reason
-        elif reply.kind == "usage_error":
-            outcome_name = "usage_error"
-            error = USAGE_ERROR_BODY
-        elif reply.kind == "failed":
-            outcome_name = "failed"
-            error = (
-                f"Docker could not run agentctl: {reply.reason}"
-                if reply.reason
-                else "Docker could not run agentctl."
-            )
-        else:
-            outcome_name = "unknown"
-            error = reply.reason or "no reply from the agent"
-
-        outcome_note: str | None = None
-        try:
-            append_entry(
-                outcome_entry(
-                    **common,
-                    outcome=outcome_name,
-                    exit_code=reply.exit_code,
-                    sequence=reply.sequence,
-                    acknowledgement=reply.acknowledgement,
-                    reply_repository=reply.repository,
-                    repository_mismatch=reply.repository_mismatch,
-                    error=error,
-                    duration_ms=duration_ms,
-                )
-            )
-        except Exception as exc:  # noqa: BLE001 - the card still stands
-            print(f"control-audit outcome write failed: {exc}", file=sys.stderr)
-            outcome_note = OUTCOME_WRITE_NOTE
-
-        card_fields = {
-            "action": action,
-            "n_value": form.get("n", "") if action == "stop_after" else None,
-            "issue_value": form.get("issue", "") if action == "next_issue" else None,
-            "container_id": container_id,
-            "repository": repository,
-            "request_id": request_id,
-        }
-        submit_url = f"/instances/{quote(name, safe='')}/control/submit"
-        status_url = f"/instances/{quote(name, safe='')}/control/status"
-
-        if reply.kind == "accepted" and reply.repository_mismatch:
-            feedback = card(
-                command=command,
-                tone="error",
-                title="Repository mismatch",
-                body=(
-                    f"The agent applied the command to {reply.repository or '—'}, "
-                    f"but this view showed {repository}. Nothing was undone."
-                ),
-                request_id=request_id,
-                sequence=reply.sequence,
-                outcome_note=outcome_note,
-            )
-        elif reply.kind == "accepted":
-            completed = reply.acknowledgement == "completed"
-            if completed:
-                feedback = card(
-                    command=command,
-                    tone="ok",
-                    title="Completed",
-                    body=reply.effect or "—",
-                    request_id=request_id,
-                    sequence=reply.sequence,
-                    note=reply.repository_note,
-                    outcome_note=outcome_note,
-                )
-            else:
-                # An accepted (non-terminal) card keeps following its
-                # command: it re-requests `track` on every `sse:fleet`
-                # event until the acknowledgement is terminal.
-                feedback = card(
-                    command=command,
-                    tone="info",
-                    title="Accepted",
-                    body=reply.effect or "—",
-                    request_id=request_id,
-                    sequence=reply.sequence,
-                    note=reply.repository_note,
-                    outcome_note=outcome_note,
-                    track_url=track_url_for(
-                        name,
-                        action=action,
-                        n_value=n_value,
-                        issue_value=issue_value,
-                        container_id=container_id,
-                        repository=repository,
-                        request_id=request_id,
-                        sequence=reply.sequence,
-                    ),
-                )
-        elif reply.kind == "rejected":
-            feedback = card(
-                command=command,
-                tone="error",
-                title="Rejected",
-                body=(
-                    f"Rejected: {reply.reason or 'no reason given'}. "
-                    "No control change was accepted."
-                ),
-                request_id=request_id,
-                sequence=reply.sequence,
-                outcome_note=outcome_note,
-            )
-        elif reply.kind == "unknown":
-            feedback = card(
-                command=command,
-                tone="error",
-                title="Outcome unknown",
-                body=UNKNOWN_BODY,
-                request_id=request_id,
-                sequence=reply.sequence,
-                outcome_note=outcome_note,
-                retry_fields={**card_fields, "submit_url": submit_url},
-                status_fields={**card_fields, "status_url": status_url},
-            )
-        elif reply.kind == "usage_error":
-            feedback = card(
-                command=command,
-                tone="error",
-                title="Not sent",
-                body=USAGE_ERROR_BODY,
-                request_id=request_id,
-                sequence=reply.sequence,
-                outcome_note=outcome_note,
-            )
-        else:  # failed: Docker could not run agentctl, nothing was sent.
-            assert reply.kind == "failed"
-            assert error is not None
-            feedback = card(
-                command=command,
-                tone="error",
-                title="Not sent",
-                body=error,
-                request_id=request_id,
-                sequence=reply.sequence,
-                outcome_note=outcome_note,
-            )
-        return HTMLResponse(feedback + body_oob(), status_code=200)
+        return await _submit_contract(request, name, row, templates, form, gateway)
 
     @app.get("/instances/{name}/control/track", response_class=HTMLResponse)
     async def instance_control_track(request: Request, name: str) -> Response:
@@ -2679,7 +1963,7 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
         The card re-requests this route on every ``sse:fleet`` event until
         its acknowledgement is terminal. Reads only the latest good
         snapshot (no Docker call, no Control audit entry): when the request
-        ID is in ``control.commands`` the card takes its acknowledgement
+        ID is in ``contract.commands`` the card takes its acknowledgement
         and detail plus the progress line from the related section; an
         absent ID below every recorded sequence stops with "No longer in
         the last 10 commands" and Check status; an absent ID otherwise
@@ -2694,15 +1978,11 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
         rows, _ = await fleet.snapshot(poll_interval=poll_interval)
         row = next((r for r in rows if r.name == name), None)
 
-        if row is not None and getattr(row, "path", "legacy") == "contract":
-            return await _track_contract(request, name, row, templates)
-
         query = dict(request.query_params)
-        values, message = _validate_track(query)
+        values, message = _validate_contract_track(query)
         if values is None:
             assert message is not None
             return HTMLResponse(f'<p class="ctl-error">{message}</p>', status_code=422)
-        status_url = f"/instances/{quote(name, safe='')}/control/status"
         if row is None:
             return HTMLResponse(
                 render_card(
@@ -2720,21 +2000,12 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 ),
                 status_code=200,
             )
-        control = None if row.control_raw_missing else row.control_raw
-        result = follow_command(
-            action=values["action"],
-            request_id=values["request_id"],
-            sequence=values["sequence"],
-            card_container_id=values["container_id"],
-            control=control,
-            reach=row.reach,
-            row_container_id=row.container_id,
-            row_exists=True,
-        )
-        return HTMLResponse(
-            follow_card(templates, name, values, result, status_url=status_url),
-            status_code=200,
-        )
+        if not _is_contract_row(row):
+            return HTMLResponse(
+                f'<p class="ctl-error">{UNSUPPORTED_CONTROL_MESSAGE}</p>',
+                status_code=404,
+            )
+        return await _track_contract(request, name, row, templates)
 
     @app.post("/instances/{name}/control/status", response_class=HTMLResponse)
     async def instance_control_status(request: Request, name: str) -> Response:
@@ -2756,6 +2027,12 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
         row = next((r for r in rows if r.name == name), None)
 
         form = parse_form(await request.body())
+        action_raw = form.get("action", "")
+        candidate_action = (
+            action_raw
+            if isinstance(action_raw, str) and action_raw in CONTRACT_CONTROL_ACTIONS
+            else None
+        )
 
         protection = check_protection(request, mode)
         if protection is not None:
@@ -2774,239 +2051,13 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 status_code=404,
             )
 
-        if getattr(row, "path", "legacy") == "contract":
-            return await _status_contract(request, name, row, templates, form, gateway)
-
-        values, validation_message = _validate_submit(form)
-        if values is None:
-            assert validation_message is not None
-            try:
-                shown_request: str | None = validate_request_id(
-                    form.get("request_id", "")
-                )
-            except ValueError:
-                shown_request = None
-            action_raw = form.get("action", "")
+        if not _is_contract_row(row):
+            _write_refused(
+                _unsupported_refused(request, name, row, action=candidate_action)
+            )
             return HTMLResponse(
-                render_card(
-                    templates,
-                    command=action_raw or "—",
-                    tone="error",
-                    title="Refused",
-                    body=validation_message,
-                    request_id=shown_request,
-                ),
-                status_code=422,
+                f'<p class="ctl-error">{UNSUPPORTED_CONTROL_MESSAGE}</p>',
+                status_code=404,
             )
 
-        action = values["action"]
-        n_value = values["n_value"]
-        issue_value = values["issue_value"]
-        container_id = values["container_id"]
-        repository = values["repository"]
-        request_id = values["request_id"]
-        command = values["command"]
-        submit_url = f"/instances/{quote(name, safe='')}/control/submit"
-        status_url = f"/instances/{quote(name, safe='')}/control/status"
-
-        def check_card(reason: str) -> str:
-            """A "Could not check" card with both Retry and Check status."""
-            return render_card(
-                templates,
-                command=command,
-                tone="error",
-                title="Outcome unknown",
-                body=f"Could not check: {reason}",
-                request_id=request_id,
-                sequence=None,
-                retry_fields={
-                    "action": action,
-                    "n_value": n_value,
-                    "issue_value": issue_value,
-                    "container_id": container_id,
-                    "repository": repository,
-                    "request_id": request_id,
-                    "submit_url": submit_url,
-                },
-                status_fields={
-                    "action": action,
-                    "n_value": n_value,
-                    "issue_value": issue_value,
-                    "container_id": container_id,
-                    "repository": repository,
-                    "request_id": request_id,
-                    "status_url": status_url,
-                },
-            )
-
-        # The card's container must still be the fleet's: otherwise the
-        # agent's record of this command is on its /data volume.
-        if row.container_id != container_id:
-            return HTMLResponse(
-                render_card(
-                    templates,
-                    command=command,
-                    tone="info",
-                    title="Accepted",
-                    body=GONE_BODY,
-                    request_id=request_id,
-                    sequence=None,
-                ),
-                status_code=200,
-            )
-
-        # The per-instance busy check refuses before the exec (409), like
-        # submit but without any audit entry.
-        in_flight = getattr(gateway, "control_in_flight", None)
-        if callable(in_flight):
-            try:
-                claimed = bool(in_flight(row.container_id))
-            except Exception:  # noqa: BLE001 - a broken probe never refuses
-                claimed = False
-            if claimed:
-                return HTMLResponse(check_card(BUSY_MESSAGE), status_code=409)
-
-        reply: ControlReply | None = None
-        try:
-            exec_result = await gateway.command_status(row.container_id, request_id)
-        except ControlBusyError:
-            return HTMLResponse(check_card(BUSY_MESSAGE), status_code=409)
-        except (ControlTimeoutError, DockerNotAvailableError) as exc:
-            reply = reply_for_exception(exc)
-        except Exception as exc:  # noqa: BLE001 - no path returns a 500
-            reply = ControlReply(
-                kind="unknown",
-                reason=str(exc)[:2000] or "command status exec failed",
-                exit_code=None,
-            )
-        else:
-            try:
-                reply = parse_command_reply(
-                    exec_result, expected_repository=repository
-                )
-            except Exception as exc:  # noqa: BLE001 - the parser never raises
-                code = getattr(exec_result, "returncode", None)
-                reply = ControlReply(
-                    kind="unknown",
-                    reason=str(exc)[:2000] or "command status exec failed",
-                    exit_code=code if isinstance(code, int) else None,
-                )
-        assert reply is not None
-
-        if reply.kind == "record":
-            acknowledgement = reply.acknowledgement
-            # The record carries `effect` as a first-class field; its
-            # `detail` line survives in the raw mapping only. Per the spec
-            # cards table, Completed shows `effect` or the record's
-            # `detail`; Superseded and Not fulfilled show the record's
-            # `detail` (a missing value renders as an em dash).
-            record_text = reply.effect or reply.raw.get("detail") or None
-            record_detail = reply.raw.get("detail") or None
-            if isinstance(acknowledgement, str) and acknowledgement in (
-                "completed",
-                "superseded",
-                "not fulfilled",
-            ):
-                if acknowledgement == "completed":
-                    terminal_body = record_text or "—"
-                else:
-                    terminal_body = record_detail or "—"
-                return HTMLResponse(
-                    render_card(
-                        templates,
-                        command=command,
-                        tone=TERMINAL_TONES[acknowledgement],
-                        title=TERMINAL_TITLES[acknowledgement],
-                        body=terminal_body,
-                        request_id=request_id,
-                        sequence=reply.sequence,
-                    ),
-                    status_code=200,
-                )
-            # A non-terminal record keeps following from the snapshot: the
-            # progress line comes from the related section there.
-            control = None if row.control_raw_missing else row.control_raw
-            result = follow_command(
-                action=action,
-                request_id=request_id,
-                sequence=reply.sequence,
-                card_container_id=container_id,
-                control=control,
-                reach=row.reach,
-                row_container_id=row.container_id,
-                row_exists=True,
-            )
-            if result.outcome == "terminal":
-                return HTMLResponse(
-                    render_card(
-                        templates,
-                        command=command,
-                        tone=result.tone,
-                        title=result.title,
-                        body=result.body,
-                        request_id=request_id,
-                        sequence=reply.sequence,
-                    ),
-                    status_code=200,
-                )
-            status_values = {
-                "action": action,
-                "n_value": n_value,
-                "issue_value": issue_value,
-                "container_id": container_id,
-                "repository": repository,
-                "request_id": request_id,
-                "sequence": reply.sequence,
-            }
-            # The agent just confirmed the command is still accepted. The
-            # record's own text is fresher than the snapshot's, so it wins;
-            # the progress line still comes from the snapshot's related
-            # section.
-            if result.outcome in ("following", "paused", "waiting"):
-                outcome = result.outcome
-            else:
-                outcome = "following"
-            body = record_text or result.body
-            return HTMLResponse(
-                follow_card(
-                    templates,
-                    name,
-                    status_values,
-                    FollowResult(
-                        outcome=outcome,
-                        acknowledgement=acknowledgement,
-                        title="Accepted",
-                        tone="info",
-                        body=body,
-                        progress=result.progress,
-                        following=True,
-                    ),
-                    status_url=status_url,
-                ),
-                status_code=200,
-            )
-        if reply.kind == "not_recorded":
-            return HTMLResponse(
-                render_card(
-                    templates,
-                    command=command,
-                    tone="error",
-                    title="Not recorded",
-                    body=NOT_RECORDED_BODY,
-                    request_id=request_id,
-                    sequence=reply.sequence,
-                    retry_fields={
-                        "action": action,
-                        "n_value": n_value,
-                        "issue_value": issue_value,
-                        "container_id": container_id,
-                        "repository": repository,
-                        "request_id": request_id,
-                        "submit_url": submit_url,
-                    },
-                ),
-                status_code=200,
-            )
-        return HTMLResponse(
-            check_card(reply.reason or "no reply from the agent"), status_code=200
-        )
+        return await _status_contract(request, name, row, templates, form, gateway)

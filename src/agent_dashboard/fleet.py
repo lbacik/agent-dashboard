@@ -9,9 +9,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote
 
 from .collector import (
     CONTRACT_MISMATCH,
@@ -29,9 +27,7 @@ from .contract_status import (
     read_contract_snapshot,
     stale_suffix,
 )
-from .control import fleet_chips
-from .drawer import DrawerDetail, read_drawer
-from .gateway import CONTRACT_PATH, LEGACY_PATH, ManagedInstance, validate_attempt_ref
+from .gateway import CONTRACT_PATH, ManagedInstance
 from .presentation import (
     LIVE,
     NOT_RUNNING,
@@ -43,14 +39,11 @@ from .presentation import (
     STALE,
     UNREACHABLE,
     UNSUPPORTED,
-    attention_rank,
     attention_rank_title,
     build_headline,
-    build_row_headline,
     format_age,
     reach_for_snapshot,
 )
-from .snapshot import SnapshotDetail, read_snapshot
 
 
 @dataclass(frozen=True)
@@ -73,33 +66,21 @@ class FleetRow:
     age_text: str | None
     has_snapshot: bool
     rank: int = 6
-    detail: SnapshotDetail | None = None
-    drawer: DrawerDetail | None = None
-    live_url: str | None = None
-    live_issue: int | None = None
-    # Raw control section for the Control console availability: the value
-    # plus whether the snapshot key was absent (missing vs null matters).
-    control_raw: Any = None
-    control_raw_missing: bool = False
-    control_age_text: str | None = None
-    # Command-state chips for the Intake cell, from the latest good
-    # snapshot's ``control`` section only (spec 8.1).
-    control_chips: tuple[str, ...] = ()
     # Contract-path view model: the Fleet view's Reach, Status headline,
-    # Attention rank and backend for a contract instance. Legacy rows leave
-    # these as the defaults and render from ``detail`` instead.
-    path: str = LEGACY_PATH
+    # Attention rank and backend for a contract instance. Noted rows (never
+    # polled) leave these as the defaults and render from the note instead.
+    path: str = CONTRACT_PATH
     backend: str | None = None
     contract: ContractDetail | None = None
     # The ``docker exec --user`` for a contract instance (the discovery
-    # label); control argv for contract mutations runs as this user. Legacy
-    # rows and misconfigured rows leave it none.
+    # label); control argv for contract mutations runs as this user. Noted
+    # rows leave it none.
     exec_user: str | None = None
     # Why a contract row holds its rank, for the rail's rank tag tooltip:
     # ``RANK_REASON_NEEDS_OPERATOR`` when rank 0 comes from the snapshot
     # needing the operator (a current halt, or the last finished attempt
     # requiring attention) rather than the instance being unreachable.
-    # Legacy and noted rows leave it unset and render the plain rank label.
+    # Noted rows leave it unset and render the plain rank label.
     rank_reason: str | None = None
 
     @property
@@ -108,16 +89,12 @@ class FleetRow:
         return attention_rank_title(self.rank, reason=self.rank_reason)
 
     @property
-    def gauge(self) -> SnapshotDetail | AttemptGauge | None:
-        """The budget bar and figure cells, whichever path read the row.
+    def gauge(self) -> AttemptGauge | None:
+        """The budget bar and figure cells for the row.
 
-        Both shapes carry the same ``budget_*``, ``context_*``, ``turns_*``
-        and ``cache_*`` fields, so the rail and the fleet matrix render one
-        markup for both paths (ADR 0017): the legacy ``detail``, or the
-        contract current attempt's gauge (none without a current attempt).
+        The contract current attempt's gauge (none without a current
+        attempt); noted rows carry no gauge.
         """
-        if self.path != CONTRACT_PATH:
-            return self.detail
         current = self.contract.current if self.contract is not None else None
         return current.gauge if current is not None else None
 
@@ -129,7 +106,7 @@ class _InstanceEntry:
     name: str
     container_id: str
     container_state: str  # "running" or "not running"
-    path: str = LEGACY_PATH
+    path: str = CONTRACT_PATH
     backend: str | None = None
     exec_user: str | None = None
     note: str | None = None
@@ -250,102 +227,11 @@ class FleetState:
             return sorted(rows, key=lambda r: (r.rank, r.name)), self.last_error
 
     @staticmethod
-    def _live_link(
-        name: str, drawer: DrawerDetail | None
-    ) -> tuple[str | None, int | None]:
-        """The current attempt's log link: ``(url, issue)`` or ``(None, None)``.
-
-        The issue prefers the current attempt's number and falls back to the
-        control plane's active attempt; the start comes from the control
-        plane. A missing attempt on either side, or a reference the log
-        routes would reject, means no Live button.
-        """
-        if drawer is None:
-            return None, None
-        issue = (
-            drawer.issue_number if drawer.issue_number is not None else drawer.active_issue
-        )
-        started = drawer.active_started
-        if issue is None or not started:
-            return None, None
-        try:
-            number, dash = validate_attempt_ref(issue, started)
-        except ValueError:
-            return None, None
-        return (
-            f"/instances/{quote(name, safe='')}/attempts/{number}/{quote(dash, safe='')}",
-            number,
-        )
-
-    @staticmethod
     def _render(entry: _InstanceEntry, now: float, poll_interval: float) -> FleetRow:
+        """Render one entry: noted rows from the note, everything else by contract."""
         if entry.note is not None:
             return FleetState._render_noted(entry)
-        if entry.path == CONTRACT_PATH:
-            return FleetState._render_contract(entry, now, poll_interval)
-        reach = reach_for_snapshot(entry.container_state, entry.outcome_kind, entry.snapshot)
-        has_snapshot = entry.snapshot is not None
-        detail = read_snapshot(
-            entry.snapshot,
-            snapshot_at=entry.snapshot_at,
-            now=now,
-            poll_interval=poll_interval,
-        )
-        age: float | None = None
-        age_text: str | None = None
-        if has_snapshot and entry.snapshot_at is not None:
-            age = max(0.0, now - entry.snapshot_at)
-            age_text = format_age(age)
-        headline = build_row_headline(
-            reach,
-            reason=entry.outcome_reason,
-            age_text=age_text,
-            has_snapshot=has_snapshot,
-            detail=detail,
-        )
-        rank = attention_rank(reach, detail, has_snapshot=has_snapshot)
-        drawer = read_drawer(entry.snapshot, control_stale=detail.control_stale)
-        live_url, live_issue = FleetState._live_link(entry.name, drawer)
-        control_raw: Any = None
-        control_raw_missing = False
-        control_age_text: str | None = None
-        control_chips: tuple[str, ...] = ()
-        if isinstance(entry.snapshot, dict):
-            if "control" not in entry.snapshot:
-                control_raw_missing = True
-            else:
-                control_raw = entry.snapshot.get("control")
-            section = entry.snapshot.get("control")
-            if isinstance(section, dict):
-                control_chips = fleet_chips(section)
-                observed = section.get("control_observed_at")
-                if isinstance(observed, str) and observed.strip():
-                    control_age_text = format_age(
-                        max(0.0, now - _parse_control_time(observed, now))
-                    )
-        return FleetRow(
-            name=entry.name,
-            state=entry.container_state,
-            container_id=entry.container_id,
-            reach=reach,
-            headline=headline,
-            snapshot_age=age,
-            age_text=age_text,
-            has_snapshot=has_snapshot,
-            rank=rank,
-            detail=detail,
-            drawer=drawer,
-            live_url=live_url,
-            live_issue=live_issue,
-            control_raw=control_raw,
-            control_raw_missing=control_raw_missing,
-            control_age_text=control_age_text,
-            control_chips=control_chips,
-            path=entry.path,
-            backend=entry.backend,
-            contract=None,
-            exec_user=entry.exec_user,
-        )
+        return FleetState._render_contract(entry, now, poll_interval)
 
     @staticmethod
     def _render_noted(entry: _InstanceEntry) -> FleetRow:
@@ -488,32 +374,12 @@ class FleetState:
             age_text=age_text,
             has_snapshot=has_snapshot,
             rank=rank,
-            detail=None,
-            live_url=None,
-            live_issue=None,
-            control_raw=None,
-            control_raw_missing=True,
-            control_chips=(),
             path=entry.path,
             backend=backend,
             contract=detail,
             exec_user=entry.exec_user,
             rank_reason=rank_reason,
         )
-
-
-def _parse_control_time(raw: str, now: float) -> float:
-    """Parse ``control_observed_at``; unparseable reads as now (age zero)."""
-    try:
-        text = raw.strip()
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        moment = datetime.fromisoformat(text)
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=UTC)
-        return moment.timestamp()
-    except ValueError:
-        return now
 
 
 async def poll_forever(

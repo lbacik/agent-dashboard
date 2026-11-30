@@ -1,10 +1,12 @@
 """SSE stream: a `fleet` event carrying the whole table after every cycle."""
 
 import asyncio
+import json
 import re
 import time
 
 import pytest
+from agent_operator_contract import documents
 from fake_gateway import FakeGateway
 from fastapi.testclient import TestClient
 
@@ -12,7 +14,24 @@ from agent_dashboard.app import SSE_RETRY_MS, create_app, fleet_event_stream, fo
 from agent_dashboard.collector import run_cycle
 from agent_dashboard.config import Settings
 from agent_dashboard.fleet import FleetState
-from agent_dashboard.gateway import ManagedInstance
+from agent_dashboard.gateway import CONTRACT_PATH, GatewayError, ManagedInstance
+
+
+def _result(name: str) -> dict:
+    """The ``result`` of a pinned package ``status`` fixture."""
+    return json.loads(documents.load_fixture(name)["stdout"])["result"]
+
+
+def _contract_instance(name: str, cid: str, state: str = "running") -> ManagedInstance:
+    return ManagedInstance(
+        name,
+        cid,
+        state,
+        path=CONTRACT_PATH,
+        instance=name,
+        exec_user="agent",
+        backend="coding-agent",
+    )
 
 
 def make_app(state, gateway=None):
@@ -37,7 +56,9 @@ def test_subscribers_wake_on_apply_cycle_and_discovery_error():
     async def scenario():
         state = FleetState()
         queue = state.subscribe()
-        await state.apply_cycle([ManagedInstance("a", "id", "running")], {}, now=1000.0)
+        await state.apply_cycle(
+            [_contract_instance("a", "aaa111")], {}, now=1000.0
+        )
         assert await asyncio.wait_for(queue.get(), timeout=1) == 1
         await state.set_discovery_error("boom")
         assert await asyncio.wait_for(queue.get(), timeout=1) == 2
@@ -109,8 +130,8 @@ def test_event_stream_emits_table_per_cycle_and_unsubscribes_on_disconnect():
 
     async def scenario():
         state = FleetState()
-        gateway = FakeGateway([ManagedInstance("worker-up", "id-up", "running")])
-        gateway.set_snapshot("id-up", {"schema_version": 1})
+        gateway = FakeGateway([_contract_instance("worker-up", "aaa111")])
+        gateway.set_contract_snapshot("aaa111", _result("status-active"))
         connected = True
 
         async def is_disconnected():
@@ -131,7 +152,7 @@ def test_event_stream_emits_table_per_cycle_and_unsubscribes_on_disconnect():
         await run_cycle(state, gateway, now=time.time())
         event = await asyncio.wait_for(pending, timeout=2)
         assert event.startswith("event: fleet\n")
-        assert "worker-up:live:Live: reporting telemetry" in event
+        assert "worker-up:live:Working on #42" in event
 
         # A disconnect ends the stream and unsubscribes the client.
         assert len(state._subscribers) == 1
@@ -153,8 +174,8 @@ def test_stream_serves_events_over_asgi_and_closes_cleanly_on_cancel():
 
     async def scenario():
         state = FleetState()
-        gateway = FakeGateway([ManagedInstance("worker-up", "id-up", "running")])
-        gateway.set_snapshot("id-up", {"schema_version": 1})
+        gateway = FakeGateway([_contract_instance("worker-up", "aaa111")])
+        gateway.set_contract_snapshot("aaa111", _result("status-active"))
         app = make_app(state, gateway)
 
         sent: list[dict] = []
@@ -182,11 +203,11 @@ def test_stream_serves_events_over_asgi_and_closes_cleanly_on_cancel():
 
             latest = _fleet_datas(sent)[-1]
             assert b"worker-up" in latest
-            assert b"Live: reporting telemetry" in latest
+            assert b"Working on #42" in latest
 
             # Ages are rendered at send time: a failed poll keeps the last
             # good snapshot visible with a fresh age in the next event.
-            gateway.set_error_code("id-up", "agent_unreachable", "no socket")
+            gateway.set_contract_error("aaa111", GatewayError("no socket"))
             before = len(_fleet_datas(sent))
             await run_cycle(state, gateway, now=time.time())
             await _wait_for(lambda: len(_fleet_datas(sent)) > before)

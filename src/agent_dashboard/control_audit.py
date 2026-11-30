@@ -75,7 +75,7 @@ def refused_entry(
     agent_version: str | None = None,
     expect_repo_guard: bool = False,
     retry: bool = False,
-    protocol: str = "legacy",
+    protocol: str = "contract",
     backend: str | None = None,
     error_code: str | None = None,
     replayed: bool | None = None,
@@ -88,8 +88,9 @@ def refused_entry(
     malformed submit). ``container_id`` is the form's value, even when the
     binding check refused it; ``expected_repository`` is the repository the
     form carried. ``retry`` is always false on review refusals. ``protocol``
-    names the path that refused (``legacy`` or ``contract``); ``backend``
-    is the contract instance's backend, else none.
+    names the path that refused (``contract`` for new entries; stored
+    ``legacy`` records stay on disk and keep parsing where consumed);
+    ``backend`` is the contract instance's backend, else none.
     """
     return _with_client({
         "at": utc_now_ms(),
@@ -134,7 +135,7 @@ def submitted_entry(
     agent_version: str | None = None,
     expect_repo_guard: bool = False,
     retry: bool = False,
-    protocol: str = "legacy",
+    protocol: str = "contract",
     backend: str | None = None,
     error_code: str | None = None,
     replayed: bool | None = None,
@@ -146,7 +147,8 @@ def submitted_entry(
     Written before ``docker exec`` runs; a failing write means the command
     is not sent. ``container_id`` is the form's value, ``retry`` is true
     when the card's Retry sent it. ``protocol`` names the path that sent
-    it (``legacy`` or ``contract``); ``backend`` is the contract
+    it (``contract`` for new entries; stored ``legacy`` records stay on
+    disk and keep parsing where consumed); ``backend`` is the contract
     instance's backend, else none.
     """
     return _with_client({
@@ -201,7 +203,7 @@ def outcome_entry(
     reason: str | None = None,
     error: str | None = None,
     duration_ms: int | None = None,
-    protocol: str = "legacy",
+    protocol: str = "contract",
     backend: str | None = None,
     error_code: str | None = None,
     replayed: bool | None = None,
@@ -214,8 +216,9 @@ def outcome_entry(
     ``usage_error``, ``failed``, or ``refused`` (``busy``). The entry is
     written after the exec; a failing write does not change the card
     shown. ``error`` is the human text and ``duration_ms`` the exec
-    duration. ``protocol`` names the path that sent it (``legacy`` or
-    ``contract``); ``backend`` is the contract instance's backend, else
+    duration. ``protocol`` names the path that sent it (``contract`` for
+    new entries; stored ``legacy`` records stay on disk and keep parsing
+    where consumed); ``backend`` is the contract instance's backend, else
     none; ``error_code`` is the contract ``error.code`` (or the
     Acknowledgement on success), ``replayed`` the reply's flag, and
     ``attempts`` the number of same-ID execs this submit ran.

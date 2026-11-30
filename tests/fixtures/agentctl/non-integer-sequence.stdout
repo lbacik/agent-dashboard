@@ -1,5 +1,0 @@
-repository: acme-corp/web-app
-request_id: dash-0123456789abcdef
-sequence: twelve
-acknowledgement: accepted
-effect: stop accepted

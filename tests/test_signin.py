@@ -903,12 +903,15 @@ def test_html_responses_carry_security_headers(lan):
     token = set_cookies(post_login(lan.client))["agent-dashboard-sign-in"]
     headers = cookie_header("agent-dashboard-sign-in", token)
     for path in ("/", "/instances/nope/history",
-                 "/instances/nope/attempts/3/abc",
-                 "/instances/nope/attempts/3/abc/progress"):
+                 "/instances/nope/stats"):
         response = lan.client.get(path, headers=headers)
         assert response.status_code == 200, path
         assert response.headers["x-frame-options"] == "DENY", path
         assert response.headers["referrer-policy"] == "same-origin", path
+    # The stats card is a drawer fragment, so only the full pages carry
+    # the sign-in script.
+    for path in ("/", "/instances/nope/history"):
+        response = lan.client.get(path, headers=headers)
         assert '<script src="/static/sign-in.js" defer></script>' in response.text, path
 
 def test_operator_chip_and_sign_out_on_every_dashboard_page(lan):
@@ -923,9 +926,12 @@ def test_operator_chip_and_sign_out_on_every_dashboard_page(lan):
         '<form class="topbar-signout" action="/logout" '
         'method="post">'
     )
-    for path in ("/", "/instances/nope/history",
-                 "/instances/nope/attempts/3/abc",
-                 "/instances/nope/attempts/3/abc/progress"):
+    # The stats card is a drawer fragment: it renders 200 with the
+    # unknown-instance hint but carries no topbar chip or sign-out form.
+    response = lan.client.get("/instances/nope/stats", headers=headers)
+    assert response.status_code == 200
+    assert "Unknown Managed instance" in response.text
+    for path in ("/", "/instances/nope/history"):
         response = lan.client.get(path, headers=headers)
         assert response.status_code == 200, path
         assert chip in response.text, path

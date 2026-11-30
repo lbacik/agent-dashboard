@@ -26,16 +26,17 @@ Start with `README.md`.
 - `gateway.py` is the only module that builds Docker argv; every argv it
   can produce is pinned by a test.
 - Templates consume framework-free view models only.
-- Test fixtures are synthetic; `tests/fixtures/contract/v1/` is copied
-  from the agent repo (source commit in `SOURCE.txt`). Contract-path
-  fixtures are never copied: they load from the pinned
-  agent-operator-contract package data at test time (ADR 0014).
+- Test fixtures are synthetic and never copied into the repo: they load
+  from the pinned agent-operator-contract package data at test time
+  (ADR 0014, ADR 0019).
 - Web tests assert HTML fragments through `TestClient`; there are no
   browser end-to-end tests.
-- The legacy and contract paths render the same views (rail, matrix,
-  cockpit modules, Activity panes). A data-path change never changes what
-  the operator sees; `tests/test_contract_parity.py` pins it (ADR 0017).
-  Changing a view element is a `DESIGN.md` change on both paths.
+- There is one data path (the contract path, ADR 0019): the contract
+  label is the only way in, and role-label-only containers render as a
+  single unsupported row with no polling and no actions. The views (rail,
+  matrix, cockpit modules, Activity panes) keep the operator-visible
+  layout pinned by ADR 0017; direct contract-view tests pin them.
+  Changing a view element is a `DESIGN.md` change.
 
 ## Done
 

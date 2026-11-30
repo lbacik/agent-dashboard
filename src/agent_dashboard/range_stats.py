@@ -10,14 +10,14 @@ range. This module is the framework-free range model behind the card:
   span), with its query encoding, human label and history-page query;
 - :func:`parse_range` / :func:`parse_cookie`: explicit query params win,
   otherwise the remembered cookie value, otherwise the default ``30d``;
-- :func:`apply_range`: cut a window-``all`` history result down to the range
-  (attempts without a parseable start count only under ``all``);
+- :func:`apply_range`: cut a cap-``all`` contract history result down to the
+  range (attempts without a parseable start count only under ``all``);
 - :func:`day_strip`: the 90-day activity strip, oldest day first.
 
-Counting matches the overview panel (``overview.summarize_instance``): every
-summary counts, including runs without a usable ``attempt.json`` (their
-outcome normalises to ``other``), so the card and the panel can never drift
-apart.
+Counting matches the overview panel (``overview.summarize_contract_instance``):
+every summary counts, including runs without a usable start (they group
+under ``all`` but never on the strip), so the card and the panel can never
+drift apart.
 """
 
 from __future__ import annotations
@@ -25,11 +25,15 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date
 from urllib.parse import parse_qsl, urlencode
 
-from .charts import OUTCOME_LABELS, OUTCOME_ORDER, normalize_outcome
-from .history import AttemptSummary, HistoryResult
+from .contract_history import (
+    ContractAttempt,
+    ContractHistoryResult,
+    apply_contract_range,
+    contract_day_strip,
+)
 
 #: Range presets in selector order.
 PRESETS = ("24h", "7d", "30d", "90d", "all")
@@ -105,7 +109,7 @@ class RangeSpec:
 
         The history page understands the same encoding as this card
         (``preset=…`` or ``from=…&to=…``), so the link keeps the exact
-        range instead of falling back to the closest legacy window.
+        range.
         """
         return self.query
 
@@ -150,105 +154,29 @@ def parse_cookie(raw: str | None) -> RangeSpec:
         return RangeSpec()
 
 
-def _day_of(timestamp: float) -> date:
-    return datetime.fromtimestamp(timestamp, tz=UTC).date()
+def apply_range(
+    result: ContractHistoryResult, spec: RangeSpec, now: float
+) -> ContractHistoryResult:
+    """Cut a cap-``all`` contract history result down to the range, newest first.
 
-
-def apply_range(result: HistoryResult, spec: RangeSpec, now: float) -> HistoryResult:
-    """Cut a window-``all`` history result down to the range, newest first.
-
-    Totals stay the full history's (so the card reads "X of Y attempts");
+    Totals stay the full listing's (so the card reads "X of Y attempts");
     only the summaries are cut. Attempts without a parseable start count
     only under ``all``: they cannot be placed on the strip or in a span.
     """
-    rows = result.summaries
-    if spec.is_custom:
-        assert spec.start is not None and spec.end is not None
-        rows = tuple(
-            s
-            for s in rows
-            if s.started_ts is not None and spec.start <= _day_of(s.started_ts) <= spec.end
-        )
-    elif spec.preset != "all":
-        cutoff = now - PRESET_DAYS[spec.preset] * 86400
-        rows = tuple(
-            s for s in rows if s.started_ts is not None and s.started_ts >= cutoff
-        )
-    return dataclasses.replace(result, summaries=tuple(rows))
-
-
-@dataclass(frozen=True)
-class StripDay:
-    """One activity-strip column: per-outcome counts for a UTC day."""
-
-    day: date
-    iso: str
-    label: str
-    counts: dict[str, int]
-    total: int
-    selected: bool
-    tooltip: str
-
-
-def _day_tooltip(label: str, total: int, counts: dict[str, int]) -> str:
-    if not total:
-        return f"{label}: no attempts"
-    bits = "".join(
-        f" · {OUTCOME_LABELS[key]} {counts[key]}"
-        for key in OUTCOME_ORDER
-        if key in counts
-    )
-    return f"{label}: {total} attempt(s){bits}"
+    cut = apply_contract_range(tuple(result.summaries), spec, now)
+    return dataclasses.replace(result, summaries=cut)
 
 
 def day_strip(
-    summaries: tuple[AttemptSummary, ...],
+    summaries: tuple[ContractAttempt, ...] | list[ContractAttempt],
     spec: RangeSpec,
     now: float,
-) -> list[StripDay]:
+):
     """Attempts per UTC day over the last :data:`STRIP_DAYS` days, oldest first.
 
     Gaps render as empty (zero-total) days so the strip always spans the same
     90 days; the selected range highlights every covered day, including empty
-    ones. ``summaries`` are the full history's (window ``all``); undated
-    attempts have no day and never appear on the strip.
+    ones. ``summaries`` are the full listing's; undated attempts have no day
+    and never appear on the strip. Groups by outcome label (display only).
     """
-    today = _day_of(now)
-    first = today - timedelta(days=STRIP_DAYS - 1)
-    per_day: dict[date, dict[str, int]] = {}
-    for summary in summaries:
-        if summary.started_ts is None:
-            continue
-        day = _day_of(summary.started_ts)
-        if day >= first:
-            bucket = per_day.setdefault(day, {})
-            key = normalize_outcome(summary.outcome_text)
-            bucket[key] = bucket.get(key, 0) + 1
-
-    def is_selected(day: date) -> bool:
-        if spec.is_custom:
-            assert spec.start is not None and spec.end is not None
-            return spec.start <= day <= spec.end
-        if spec.preset == "all":
-            return True
-        span = int(PRESET_DAYS[spec.preset])
-        return day > today - timedelta(days=span)
-
-    out: list[StripDay] = []
-    for offset in range(STRIP_DAYS):
-        day = first + timedelta(days=offset)
-        bucket = per_day.get(day, {})
-        label = f"{day.day} {day:%b}"
-        total = sum(bucket.values())
-        out.append(
-            StripDay(
-                day=day,
-                iso=day.isoformat(),
-                label=label,
-                counts=dict(bucket),
-                total=total,
-                selected=is_selected(day),
-                tooltip=_day_tooltip(label, total, bucket),
-            )
-        )
-    return out
+    return contract_day_strip(summaries, spec, now)

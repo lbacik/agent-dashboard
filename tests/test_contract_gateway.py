@@ -148,14 +148,19 @@ def test_contract_exec_uses_the_contract_timeout_policy():
     assert seen["timeout"] == 2.5
 
 
-def test_control_still_uses_the_default_runner(monkeypatch):
+def test_contract_mutation_still_uses_the_default_runner(monkeypatch):
     from test_gateway import _FakeProcess, _patch_create_subprocess
 
     proc = _FakeProcess(stdout=b"repository: a/b\nrequest_id: x\n", returncode=0)
     seen = _patch_create_subprocess(monkeypatch, proc)
     gateway = DockerGateway()
     exec_result = asyncio.run(
-        gateway.control("abc123", "stop", request_id="dash-0123456789abcdef")
+        gateway.contract_mutation(
+            "abc123",
+            "stop",
+            request_id="dash-0123456789abcdef",
+            expect_repo="a/b",
+        )
     )
     assert exec_result.returncode == 0
     assert seen["argv"][:2] == ["docker", "exec"]

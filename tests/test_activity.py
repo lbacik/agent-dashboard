@@ -1,19 +1,26 @@
-"""Drawer Activity widget: state detection, per-turn pairing and previews.
+"""Contract Activity widget: Now and Last-call panes from the Attempt Archive.
 
-Vocabulary: Attempt log, Evidence file, Managed instance, Implementation
-attempt.
+The drawer's Activity widget shows the same panes for every instance (ADR
+0017): the tool call running now (or the model working), and the latest
+paired call with its response. A contract instance reads them from its
+Attempt Archive: ``events.jsonl`` maps onto the shared event rows (so
+:mod:`agent_dashboard.activity` pairing and previews apply unchanged),
+and the Evidence files it names arrive in one more export exec. A backend
+whose events name no Evidence (coding-agent's shape) reads its model turns
+from ``transcript.jsonl`` instead, Evidence included. The scroll keeper
+keys travel with the same markup: the body keeps the stable
+``activity-body`` key while each call/response pane keys per call.
 """
 
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
+import re
 import time
 
 from fake_gateway import FakeGateway
 from fastapi.testclient import TestClient
-from test_web import fresh_snapshot, load_snapshot
 
 from agent_dashboard.activity import (
     call_preview,
@@ -24,13 +31,21 @@ from agent_dashboard.activity import (
     turn_pairs,
 )
 from agent_dashboard.app import create_app
-from agent_dashboard.attempt_log import read_attempt_log
+from agent_dashboard.attempt_log import read_log_event
+from agent_dashboard.collector import run_cycle
 from agent_dashboard.config import Settings
+from agent_dashboard.contract_activity import (
+    fetch_members,
+    read_archive_events,
+)
 from agent_dashboard.fleet import FleetState
-from agent_dashboard.gateway import FileResult, ManagedInstance
+from agent_dashboard.gateway import (
+    CONTRACT_PATH,
+    ControlExec,
+    ManagedInstance,
+)
 
-STARTED_DASH = "2026-09-27T16-33-43.385090Z"
-STARTED_COLON = "2026-09-27T16:33:43.385090Z"
+ATTEMPT_ID = "#42/1"
 
 
 def _ev(name, detail="", level="INFO", timestamp="2026-09-27T16:34:00Z"):
@@ -44,61 +59,86 @@ def _ev(name, detail="", level="INFO", timestamp="2026-09-27T16:34:00Z"):
     }
 
 
-def _payload(events, **overrides):
-    base = {
-        "layout": "attempt-log/v1",
-        "issue": 98,
-        "started": STARTED_DASH,
-        "attempt": {"outcome": None},
-        "events": events,
-        "total_events": len(events),
-        "unreadable": 0,
-        "truncated": False,
-        "file_size": 0,
-    }
-    base.update(overrides)
-    return base
-
-
 def _parsed(events):
-    result = read_attempt_log(
-        json.dumps(_payload(events)).encode(), 0, issue=98, started=STARTED_DASH
-    )
-    assert result.ok
-    return result.events
+    """The legacy-shaped events as shared rows (pure pairing/preview input)."""
+    return tuple(read_log_event(ev, seq) for seq, ev in enumerate(events, 1))
 
 
-def _tail_payload_from(log_payload):
-    """Convert a head-layout scripted payload into a tail-layout one."""
-    tail = dict(log_payload)
-    if tail.get("layout") == "attempt-log/v1":
-        tail["layout"] = "attempt-log-tail/v1"
-    return tail
+def _cline(event, text, at="2026-11-06T09:00:00Z", level="info"):
+    """One ``events.jsonl`` line in the simple-coding-agent native shape."""
+    return {"at": at, "level": level, "event": event, "text": text}
 
 
-def make_activity_client(snapshot, log_payload, files=None):
-    """A running instance with one telemetry snapshot plus a scripted tail."""
+def _tool_lines():
+    """A running Read call plus a paired Bash last call, archive-shaped."""
+    return [
+        _cline(
+            "native.tool_call",
+            "Bash [main] -> 0001_tool_call.json",
+            at="2026-11-06T09:00:00Z",
+        ),
+        _cline(
+            "native.tool_result",
+            "Bash [main] -> 0002_tool_result.json",
+            at="2026-11-06T09:00:09Z",
+        ),
+        _cline(
+            "native.model_response",
+            "-> 0003_model_response.txt (chars=3)",
+            at="2026-11-06T09:01:00Z",
+        ),
+        _cline(
+            "native.tool_call",
+            "Read [main] -> 0004_tool_call.json",
+            at="2026-11-06T09:02:00Z",
+        ),
+    ]
+
+
+def _tool_files():
+    return {
+        "0001_tool_call.json": json.dumps(
+            {"command": "ls -la", "description": "list files"}
+        ).encode(),
+        "0002_tool_result.json": json.dumps(
+            {"stdout": "a\n", "stderr": "", "is_error": False}
+        ).encode(),
+        "0003_model_response.txt": b"working on the widget",
+        "0004_tool_call.json": json.dumps({"file_path": "/x.py"}).encode(),
+    }
+
+
+def _status_result():
+    """The pinned package ``status-active`` result (current attempt #42/1)."""
+    from agent_operator_contract import documents
+
+    return json.loads(documents.load_fixture("status-active")["stdout"])["result"]
+
+
+def make_activity_client(event_lines, files=None):
+    """A running contract instance with a scripted Attempt Archive."""
     now = time.time()
     state = FleetState()
-    gateway = FakeGateway([ManagedInstance("work", "id-work", "running")])
-    snap = fresh_snapshot(copy.deepcopy(snapshot), now)
-    # Normalize the active attempt reference to the scripted log's issue
-    # and a started_at the log routes accept (fractional seconds).
-    current = snap.get("current_attempt")
-    if isinstance(current, dict):
-        current["issue_number"] = 98
-    control = snap.get("control")
-    if isinstance(control, dict):
-        active = control.get("active_attempt")
-        if isinstance(active, dict):
-            active["issue_number"] = 98
-            active["started_at"] = STARTED_COLON
-    gateway.set_snapshot("id-work", snap)
+    gateway = FakeGateway(
+        [
+            ManagedInstance(
+                "work",
+                "abc123",
+                "running",
+                path=CONTRACT_PATH,
+                instance="work",
+                exec_user="agent",
+                backend="coding-agent",
+            )
+        ]
+    )
+    gateway.set_contract_snapshot("abc123", _status_result())
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
-    gateway.set_log("id-work", log_payload)
-    gateway.set_tail("id-work", _tail_payload_from(log_payload))
-    for filename, result in (files or {}).items():
-        gateway.set_file("id-work", "98", STARTED_DASH, filename, result)
+    members = {
+        "events.jsonl": "\n".join(json.dumps(line) for line in event_lines).encode()
+    }
+    members.update(files or {})
+    gateway.set_contract_archive("abc123", ATTEMPT_ID, members)
     app = create_app(
         state=state,
         settings=Settings(poll_interval=5.0),
@@ -108,23 +148,11 @@ def make_activity_client(snapshot, log_payload, files=None):
     return TestClient(app, base_url="http://localhost"), state, gateway
 
 
-def run_cycle(state, gateway, **kwargs):
-    from agent_dashboard.collector import run_cycle as _run
-
-    return _run(state, gateway, **kwargs)
-
-
-def _file(content: bytes) -> FileResult:
-    return FileResult(content=content, total_size=len(content), truncated=False)
-
-
-BASH_CALL = _file(
-    json.dumps({"command": "ls -la", "description": "list files"}).encode()
-)
-BASH_RESULT = _file(
-    json.dumps({"stdout": "a\n", "stderr": "", "is_error": False}).encode()
-)
-MODEL_TXT = _file(b"working on the widget")
+BASH_CALL = json.dumps({"command": "ls -la", "description": "list files"}).encode()
+BASH_RESULT = json.dumps(
+    {"stdout": "a\n", "stderr": "", "is_error": False}
+).encode()
+MODEL_TXT = b"working on the widget"
 
 
 # --- per-turn pairing --------------------------------------------------------
@@ -262,18 +290,16 @@ def test_step_label_drops_the_native_prefix():
 
 
 def test_activity_shows_the_agent_step_outside_the_model():
-    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
-    events = [
-        _ev("model_execution_started", ""),
-        _ev("tool_call", "Bash [main] -> 0001_tool_call.json"),
-        _ev("tool_result", "Bash [main] -> 0002_tool_result.json"),
-        _ev("model_response", "-> 0003_model_response.txt (chars=3)"),
-        _ev("model_execution_finished", "status=succeeded"),
-        _ev("final_check_started", "check=uv run pytest"),
+    lines = [
+        _cline("model_execution_started", ""),
+        _cline("native.tool_call", "Bash [main] -> 0001_tool_call.json"),
+        _cline("native.tool_result", "Bash [main] -> 0002_tool_result.json"),
+        _cline("native.model_response", "-> 0003_model_response.txt (chars=3)"),
+        _cline("model_execution_finished", "status=succeeded"),
+        _cline("final_check_started", "check=uv run pytest"),
     ]
     client, _, _ = make_activity_client(
-        snapshot,
-        _payload(events),
+        lines,
         {
             "0001_tool_call.json": BASH_CALL,
             "0002_tool_result.json": BASH_RESULT,
@@ -298,6 +324,23 @@ def test_empty_stream_reads_as_empty():
 def test_turn_pairs_never_raise_on_garbage():
     assert turn_pairs(None) == {}  # type: ignore[arg-type]
     assert find_activity(None).state == "empty"  # type: ignore[arg-type]
+
+
+def test_archive_events_map_native_tool_calls_onto_shared_rows():
+    rows = read_archive_events(
+        "\n".join(json.dumps(line) for line in _tool_lines()).encode()
+    )
+    assert [row.event for row in rows] == [
+        "tool_call",
+        "tool_result",
+        "model_response",
+        "tool_call",
+    ]
+    activity = find_activity(rows)
+    assert activity.state == "tool"
+    assert [ev.seq for ev in activity.current] == [4]
+    assert activity.last_call is not None and activity.last_call.seq == 1
+    assert activity.last_result is not None and activity.last_result.seq == 2
 
 
 # --- previews ----------------------------------------------------------------
@@ -390,39 +433,11 @@ def test_elapsed_text_renders_seconds_minutes_hours():
     assert elapsed_text("bad", "2026-09-27T16:34:05Z") == ""
 
 
-# --- route -------------------------------------------------------------------
+# --- route: Now / Last-call panes from the archive ---------------------------
 
 
 def test_activity_shows_running_tool_and_last_call():
-    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
-    events = [
-        _ev(
-            "tool_call",
-            "Bash [main] -> 0001_tool_call.json",
-            timestamp="2026-09-27T16:34:00Z",
-        ),
-        _ev(
-            "tool_result",
-            "Bash [main] -> 0002_tool_result.json",
-            timestamp="2026-09-27T16:34:09Z",
-        ),
-        _ev("model_response", "-> 0003_model_response.txt (chars=3)"),
-        _ev(
-            "tool_call",
-            "Read [main] -> 0004_tool_call.json",
-            timestamp="2026-09-27T16:35:00Z",
-        ),
-    ]
-    client, _, _ = make_activity_client(
-        snapshot,
-        _payload(events),
-        {
-            "0001_tool_call.json": BASH_CALL,
-            "0002_tool_result.json": BASH_RESULT,
-            "0003_model_response.txt": MODEL_TXT,
-            "0004_tool_call.json": _file(json.dumps({"file_path": "/x.py"}).encode()),
-        },
-    )
+    client, _, _ = make_activity_client(_tool_lines(), _tool_files())
     body = client.get("/instances/work/activity").text
     assert "Read" in body
     assert "running" in body
@@ -431,114 +446,280 @@ def test_activity_shows_running_tool_and_last_call():
     assert "Bash" in body
     assert "list files" in body or "ls -la" in body
     assert "log" in body
-    assert "?q=0004_tool_call.json" in body
-    assert "?q=0001_tool_call.json" in body
-    assert "?q=0002_tool_result.json" in body
+    assert "/instances/work/attempt/%2342%2F1" in body
 
 
 def test_activity_shows_model_working_with_last_message():
-    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
-    events = [
-        _ev("tool_call", "Bash [main] -> 0001_tool_call.json"),
-        _ev("tool_result", "Bash [main] -> 0002_tool_result.json"),
-        _ev("model_response", "-> 0003_model_response.txt (chars=3)"),
+    lines = [
+        _cline("native.tool_call", "Bash [main] -> 0001_tool_call.json"),
+        _cline("native.tool_result", "Bash [main] -> 0002_tool_result.json"),
+        _cline("native.model_response", "-> 0003_model_response.txt (chars=3)"),
     ]
-    client, _, _ = make_activity_client(
-        snapshot,
-        _payload(events),
-        {
-            "0001_tool_call.json": BASH_CALL,
-            "0002_tool_result.json": BASH_RESULT,
-            "0003_model_response.txt": MODEL_TXT,
-        },
-    )
+    files = {
+        "0001_tool_call.json": BASH_CALL,
+        "0002_tool_result.json": BASH_RESULT,
+        "0003_model_response.txt": MODEL_TXT,
+    }
+    client, _, _ = make_activity_client(lines, files)
     body = client.get("/instances/work/activity").text
     assert "Model is working" in body
     assert "working on the widget" in body
 
 
 def test_activity_marks_failed_results():
-    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
-    events = [
-        _ev("tool_call", "Bash [main] -> 0001_tool_call.json"),
-        _ev("tool_result", "Bash [main] -> 0002_tool_result.json"),
+    lines = [
+        _cline("native.tool_call", "Bash [main] -> 0001_tool_call.json"),
+        _cline("native.tool_result", "Bash [main] -> 0002_tool_result.json"),
     ]
-    client, _, _ = make_activity_client(
-        snapshot,
-        _payload(events),
-        {
-            "0001_tool_call.json": BASH_CALL,
-            "0002_tool_result.json": _file(
-                json.dumps({"stdout": "", "is_error": True}).encode()
-            ),
-        },
-    )
+    files = {
+        "0001_tool_call.json": BASH_CALL,
+        "0002_tool_result.json": json.dumps({"stdout": "", "is_error": True}).encode(),
+    }
+    client, _, _ = make_activity_client(lines, files)
     body = client.get("/instances/work/activity").text
     assert "error" in body
 
 
-def test_activity_truncated_tail_still_shows_newest_calls():
-    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
-    payload = _payload(
-        [_ev("tool_call", "Bash [main] -> 0999_tool_call.json")],
-        truncated=True,
-        total_events=5000,
-        file_size=5 * 1024 * 1024,
-    )
-    client, _, _ = make_activity_client(
-        snapshot,
-        payload,
-        {"0999_tool_call.json": BASH_CALL},
+def test_activity_without_evidence_reads_the_transcript():
+    """A coding-agent-shaped archive: lifecycle events plus transcript turns."""
+    lines = [
+        _cline("claim_opened", "claimed issue #42", at="2026-11-06T08:50:00Z"),
+        _cline("native.step", "step started", at="2026-11-06T08:51:00Z"),
+    ]
+    transcript = "\n".join(
+        [
+            json.dumps(
+                {
+                    "kind": "response",
+                    "at": "2026-11-06T09:00:00Z",
+                    "conversation": "main",
+                    "message": {
+                        "content": [{"type": "text", "text": "working on the widget"}],
+                        "tool_calls": [
+                            {"id": "c1", "name": "Bash", "args": {"command": "ls"}}
+                        ],
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "kind": "request",
+                    "at": "2026-11-06T09:01:00Z",
+                    "conversation": "main",
+                    "new_messages": [
+                        {"type": "tool", "tool_call_id": "c1", "content": "a\n"}
+                    ],
+                }
+            ),
+        ]
+    ).encode()
+    client, _, gateway = make_activity_client(
+        lines, {"transcript.jsonl": transcript}
     )
     body = client.get("/instances/work/activity").text
-    assert "larger than the read cap" not in body
+    assert "Model is working" in body
+    assert "working on the widget" in body
+    assert "Last call" in body
     assert "Bash" in body
-    assert "running" in body
-
-
-def test_activity_stays_visible_through_publishing():
-    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
-    snapshot["current_attempt"] = None
-    assert snapshot["control"]["active_attempt"]["started_at"]
-    client, _, _ = make_activity_client(
-        snapshot, _payload([_ev("tool_call", "Bash [main] -> 0001_tool_call.json")])
-    )
-    body = client.get("/instances/work").text
-    assert "n/a" in body
-    assert "/instances/work/activity" in body
-
-
-def test_activity_refresh_reads_each_evidence_file_at_most_once():
-    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
-    events = [
-        _ev("tool_call", "Bash [main] -> 0001_tool_call.json"),
-        _ev("tool_result", "Bash [main] -> 0002_tool_result.json"),
-        _ev("model_response", "-> 0003_model_response.txt (chars=3)"),
+    # The transcript carries the Evidence in-memory: only two execs ran.
+    assert [call[3] for call in gateway.contract_members_calls] == [
+        ("events.jsonl",),
+        ("transcript.jsonl",),
     ]
-    client, _, gateway = make_activity_client(
-        snapshot,
-        _payload(events),
-        {
-            "0001_tool_call.json": BASH_CALL,
-            "0002_tool_result.json": BASH_RESULT,
-            "0003_model_response.txt": MODEL_TXT,
-        },
-    )
+
+
+def test_activity_fetches_events_then_evidence_in_one_batch():
+    client, _, gateway = make_activity_client(_tool_lines(), _tool_files())
     client.get("/instances/work/activity")
-    first = list(gateway.file_calls)
-    assert first
-    client.get("/instances/work/activity")
-    assert gateway.file_calls == first
+    assert gateway.contract_members_calls == [
+        ("abc123", "agent", ATTEMPT_ID, ("events.jsonl",)),
+        (
+            "abc123",
+            "agent",
+            ATTEMPT_ID,
+            (
+                "0004_tool_call.json",
+                "0001_tool_call.json",
+                "0002_tool_result.json",
+                "0003_model_response.txt",
+            ),
+        ),
+    ]
+
+
+def test_fetch_members_reports_a_torn_read_without_a_retry():
+    """A member disagreeing with its manifest reads as an error (issue #231).
+
+    The live widget discards a torn read and keeps the last good result
+    until the next cycle catches up, so there is no retry within the
+    cycle; gateway failures still propagate to the caller.
+    """
+
+    async def go():
+        calls = 0
+
+        async def fetch():
+            nonlocal calls
+            calls += 1
+            return ControlExec(stdout=b"truncated-tar", stderr=b"", returncode=0)
+
+        result = await fetch_members(fetch, ["events.jsonl"], attempt_id=ATTEMPT_ID)
+        assert not result.ok
+        assert result.members is None
+        assert calls == 1
+
+    asyncio.run(go())
 
 
 def test_activity_drawer_widget_has_fixed_slot_collapse_and_summary():
-    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
-    client, _, _ = make_activity_client(
-        snapshot, _payload([_ev("tool_call", "Bash [main] -> 0001_tool_call.json")])
-    )
+    client, _, _ = make_activity_client(_tool_lines(), _tool_files())
     body = client.get("/instances/work").text
-    assert 'hx-preserve' in body
+    assert "hx-preserve" in body
     assert 'data-activity-group="activity"' in body
     assert "activity-sum" in body
     assert "Loading activity" in body
     assert "sse:fleet" in body
+
+
+# --- scroll keeper -----------------------------------------------------------
+
+BODY_KEY = '<div class="activity-body" data-scroll-key="activity-body"'
+
+PANE = re.compile(r'<pre[^>]*class="activity-io[^"]*"[^>]*>')
+KEY = re.compile(r'data-scroll-key="([^"]+)"')
+
+
+def pane_keys(html):
+    """Every call/response pane carries a key identifying its call."""
+    panes = PANE.findall(html)
+    assert panes, "expected call/response panes in the activity fragment"
+    keys = []
+    for pane in panes:
+        match = KEY.search(pane)
+        assert match, f"scroll container without a stable key: {pane}"
+        keys.append(match.group(1))
+    return keys
+
+
+def test_activity_body_carries_stable_key_across_poll_cycles():
+    """The drawer keeps the same body key on every `sse:fleet` refresh."""
+    client, _, _ = make_activity_client(_tool_lines(), _tool_files())
+    for _ in range(2):
+        body = client.get("/instances/work").text
+        assert BODY_KEY in body
+
+
+def test_every_pane_in_activity_fragment_is_keyed_per_call():
+    client, _, _ = make_activity_client(_tool_lines(), _tool_files())
+    html = client.get("/instances/work/activity").text
+    assert pane_keys(html) == [
+        "activity-now-0004_tool_call.json",
+        "activity-last-call-0001_tool_call.json",
+        "activity-last-response-0002_tool_result.json",
+    ]
+
+
+def test_same_call_keeps_same_keys():
+    """Consecutive poll cycles re-render the identical key set."""
+    client, _, _ = make_activity_client(_tool_lines(), _tool_files())
+    first = pane_keys(client.get("/instances/work/activity").text)
+    second = pane_keys(client.get("/instances/work/activity").text)
+    assert first == second
+
+
+def test_new_current_call_gets_a_new_now_key():
+    """A new "Now" call starts at the top; the untouched Last call holds."""
+    client, _, _ = make_activity_client(_tool_lines(), _tool_files())
+    before = pane_keys(client.get("/instances/work/activity").text)
+
+    lines = [
+        *_tool_lines(),
+        _cline("native.model_response", "-> 0005_model_response.txt (chars=3)"),
+        _cline(
+            "native.tool_call",
+            "Edit [main] -> 0006_tool_call.json",
+            at="2026-11-06T09:03:00Z",
+        ),
+    ]
+    files = {
+        **_tool_files(),
+        "0005_model_response.txt": MODEL_TXT,
+        "0006_tool_call.json": json.dumps(
+            {"file_path": "/x.py", "old_string": "a", "new_string": "b"}
+        ).encode(),
+    }
+    client, _, _ = make_activity_client(lines, files)
+    after = pane_keys(client.get("/instances/work/activity").text)
+
+    assert "activity-now-0006_tool_call.json" in after
+    assert "activity-now-0004_tool_call.json" not in after
+    assert "activity-last-call-0001_tool_call.json" in after
+    assert "activity-last-response-0002_tool_result.json" in after
+    assert before != after
+
+
+def test_new_last_call_gets_new_last_keys():
+    """A new "Last call" pair starts at the top; the same "Now" holds."""
+    client, _, _ = make_activity_client(_tool_lines(), _tool_files())
+    before = pane_keys(client.get("/instances/work/activity").text)
+    assert "activity-last-call-0001_tool_call.json" in before
+
+    lines = [
+        _cline(
+            "native.tool_call",
+            "Bash [main] -> 0011_tool_call.json",
+            at="2026-11-06T09:00:00Z",
+        ),
+        _cline(
+            "native.tool_result",
+            "Bash [main] -> 0012_tool_result.json",
+            at="2026-11-06T09:00:09Z",
+        ),
+        _cline("native.model_response", "-> 0013_model_response.txt (chars=3)"),
+        _cline(
+            "native.tool_call",
+            "Read [main] -> 0004_tool_call.json",
+            at="2026-11-06T09:02:00Z",
+        ),
+    ]
+    files = {
+        "0011_tool_call.json": BASH_CALL,
+        "0012_tool_result.json": BASH_RESULT,
+        "0013_model_response.txt": MODEL_TXT,
+        "0004_tool_call.json": json.dumps({"file_path": "/x.py"}).encode(),
+    }
+    client, _, _ = make_activity_client(lines, files)
+    after = pane_keys(client.get("/instances/work/activity").text)
+
+    assert "activity-last-call-0011_tool_call.json" in after
+    assert "activity-last-response-0012_tool_result.json" in after
+    assert "activity-last-call-0001_tool_call.json" not in after
+    assert "activity-now-0004_tool_call.json" in after
+    assert before != after
+
+
+def test_activity_fragment_starts_fresh_without_stored_positions():
+    """No pane persists scroll in storage: a reload starts at the top."""
+    client, _, _ = make_activity_client(_tool_lines(), _tool_files())
+    html = client.get("/instances/work/activity").text
+    for pane in PANE.findall(html):
+        assert "localStorage" not in pane
+        assert "sessionStorage" not in pane
+    assert "localStorage" not in html
+    assert "sessionStorage" not in html
+
+
+def test_collapse_and_live_summary_keep_working():
+    """The scroll keys do not disturb the collapse state or live summary."""
+    client, _, _ = make_activity_client(_tool_lines(), _tool_files())
+    drawer = client.get("/instances/work").text
+    assert BODY_KEY in drawer
+    assert "hx-preserve" in drawer
+    assert 'data-activity-group="activity"' in drawer
+    assert "activity-sum" in drawer
+    assert "sse:fleet" in drawer
+    assert 'hx-swap="innerHTML"' in drawer
+    assert "hx-swap=\"innerHTML scroll" not in drawer
+    assert "hx-swap=\"innerHTML show" not in drawer
+    fragment = client.get("/instances/work/activity").text
+    assert "activity-sum" in fragment

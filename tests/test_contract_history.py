@@ -940,44 +940,32 @@ def test_overview_lists_an_unreadable_contract_instance_below_the_charts():
     assert "web-1" in body
 
 
-def test_overview_contract_and_legacy_rows_share_the_strip():
+def test_overview_contract_and_unsupported_rows_share_the_panel():
+    from agent_dashboard.gateway import UNSUPPORTED_NO_CONTRACT_LABEL
+
     state = FleetState()
     gateway = FakeGateway(
         [
             ManagedInstance(
                 "web-1",
-                "abcweb",
+                "aaa111",
                 "running",
                 path=CONTRACT_PATH,
                 instance="web-1",
                 exec_user="agent",
             ),
-            ManagedInstance("old-1", "id-old-1", "running"),
+            ManagedInstance(
+                "old-1",
+                "bbb222",
+                "running",
+                note=UNSUPPORTED_NO_CONTRACT_LABEL,
+            ),
         ]
     )
-    gateway.set_contract_snapshot("abcweb", _status_result())
-    gateway.set_history(
-        "id-old-1",
-        {
-            "layout": "attempt-logs/v1",
-            "attempts": [
-                {
-                    "issue": 9,
-                    "started": _iso(1).replace(":", "-"),
-                    "attempt": {
-                        "outcome": "complete",
-                        "started_at": _iso(1),
-                        "duration_seconds": 60,
-                    },
-                }
-            ],
-            "active_started_at": None,
-            "unreadable": 0,
-        },
-    )
+    gateway.set_contract_snapshot("aaa111", _status_result())
     asyncio.run(run_cycle(state, gateway, now=1000.0))
     gateway.set_contract_attempts(
-        "abcweb", {None: _envelope([_attempt("a-1", 1, _iso(1), _iso(1))], None)}
+        "aaa111", {None: _envelope([_attempt("a-1", 1, _iso(1), _iso(1))], None)}
     )
     app = create_app(
         state=state,
@@ -989,10 +977,14 @@ def test_overview_contract_and_legacy_rows_share_the_strip():
     response = client.get("/overview?preset=all")
     assert response.status_code == 200
     body = response.text
+    # The contract row renders by outcome label; the role-label-only row
+    # is never polled and reads as an error row below the charts.
     assert "web-1" in body
-    assert "old-1" in body
-    assert "complete" in body
     assert "Delivered" in body
+    assert "old-1" in body
+    assert "overview-errors" in body
+    assert "not a readable contract instance" in body
+    assert gateway.contract_attempts_calls == [("aaa111", "agent", 100, None)]
 
 
 def test_overview_collect_merges_labels_and_cost_as_missing():
@@ -1027,7 +1019,6 @@ def test_overview_collect_merges_labels_and_cost_as_missing():
         total=2,
         unreadable=0,
     )
-    assert inst.is_contract is True
     assert inst.ok is True
     assert inst.cost_total is None
     assert inst.cost_missing == 2
@@ -1069,8 +1060,8 @@ def test_overview_collect_merges_labels_and_cost_as_missing():
     assert result.contract_labels == {"delivered": "Delivered", "no-changes": "No Changes"}
     keys = overview_chart_keys(result)
     labels = overview_chart_labels(result)
-    assert "complete" in keys  # legacy key space stays
-    assert "delivered" in keys  # label slugs extend it
-    assert labels["delivered"] == "Delivered"
+    # Contract-only key space: outcome-label slugs sorted by display label.
+    assert keys == ["delivered", "no-changes"]
+    assert labels == {"delivered": "Delivered", "no-changes": "No Changes"}
     assert result.contract_summaries
     assert all(row.cost_total is None for row in result.rows)

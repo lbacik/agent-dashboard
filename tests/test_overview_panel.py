@@ -1,33 +1,25 @@
 """The fleet page's lazily loaded overview panel (``/overview``).
 
 The panel takes the drawer card's range selector (presets plus a fleet-wide
-activity strip) and renders outcomes and cost per instance. Its range is
-remembered in its own cookie, apart from the drawer's.
-Vocabulary: Attempt log, Managed instance, Reach.
+activity strip) and renders contract attempt outcomes per instance. Its range
+is remembered in its own cookie, apart from the drawer's.
+Vocabulary: Managed instance, Reach.
 """
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta
 
-from test_drawer_stats import history_with, make_stats_client
+from test_overview import make_overview_client, two_instance_pages
 
 from agent_dashboard.gateway import GatewayError
 from agent_dashboard.range_stats import COOKIE_NAME, FLEET_COOKIE_NAME
 
 
 def two_instances():
-    client, _, gateway, now = make_stats_client({"alpha": "running", "beta": "running"})
-    gateway.set_history(
-        "id-alpha",
-        history_with(
-            now,
-            (1, 1, "complete", 1.0),
-            (2, 2, "incomplete", 2.0),
-            (3, 40, "complete", 8.0),
-        ),
-    )
-    gateway.set_history("id-beta", history_with(now, (9, 3, "handoff", 0.5)))
+    now = time.time()
+    client, _, gateway, now = make_overview_client(two_instance_pages(now), now=now)
     return client, gateway, now
 
 
@@ -43,7 +35,10 @@ def test_panel_renders_both_charts_presets_and_strip():
     # Default range is the drawer's: last 30 days.
     assert "last 30 days" in body
     assert 'aria-current="true">30d</a>' in body
-    assert "$3.50" in body  # 1.00 + 2.00 + 0.50 within 30 days
+    # Contract major 1 carries no per-attempt usage: never a dollar total.
+    assert "no cost data" in body
+    assert "No cost data in this range." in body
+    assert "Delivered" in body
 
 
 def test_panel_bars_link_to_history_with_the_exact_range():
@@ -56,8 +51,8 @@ def test_panel_bars_link_to_history_with_the_exact_range():
 def test_panel_preset_all_includes_old_attempts():
     client, _, _ = two_instances()
     body = client.get("/overview?preset=all").text
-    assert "$11.50" in body
     assert "all time" in body
+    assert "4</strong> attempt(s)" in body
 
 
 def test_panel_custom_span_from_strip():
@@ -65,7 +60,7 @@ def test_panel_custom_span_from_strip():
     day = datetime.fromtimestamp(now - 40 * 86400, tz=UTC).date()
     lo, hi = (day - timedelta(days=1)).isoformat(), (day + timedelta(days=1)).isoformat()
     body = client.get(f"/overview?from={lo}&to={hi}").text
-    assert "$8.00" in body
+    assert "Delivered" in body
     assert 'aria-current="true"' not in body
 
 
@@ -82,15 +77,15 @@ def test_panel_remembers_its_range_apart_from_the_drawer():
 
 def test_panel_lists_unreadable_instance_outside_totals():
     client, gateway, _ = two_instances()
-    gateway.set_history_error("id-beta", GatewayError("no socket"))
+    gateway.set_contract_attempts("abcbeta", {None: GatewayError("no socket")})
     body = client.get("/overview").text
     assert "overview-errors" in body
-    assert "Could not read the Attempt log: no socket" in body
-    assert "$3.00" in body
+    assert "Could not read the Attempt list: no socket" in body
+    assert "2</strong> attempt(s)" in body
 
 
 def test_panel_with_no_instances():
-    client, _, _, _ = make_stats_client({})
+    client, _, _, _ = make_overview_client({}, names=())
     body = client.get("/overview").text
     assert "No managed instances found." in body
     assert "stats-strip" not in body
