@@ -4,7 +4,10 @@
    disabled-action refusal from the review route re-renders this composer
    with `review_error` and the entered values (`entered_action`,
    `entered_n`, `entered_issue`); the live preview script re-syncs from
-   the checked radio and the typed values after the swap. #}
+   the checked radio and the typed values after the swap. The 01 module bar
+   summary travels out of band (same swap, no `<details>` re-render), so the
+   collapsed bar stays live. #}
+{% if module_summary is defined %}<span id="control-{{ slug }}-sum" class="vc-module-sum" hx-swap-oob="true">{{ module_summary }}</span>{% endif %}
 {% if error %}
 <p class="hint">{{ error }}</p>
 {% elif av.unavailable %}

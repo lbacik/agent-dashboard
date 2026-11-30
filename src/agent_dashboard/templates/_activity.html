@@ -5,17 +5,19 @@
    itself opts into the shared scroll keeper (`scroll-keep.js`) with the
    stable key `activity-body` (see `_drawer.html`); each call/response
    pane keys per call (`activity-now-<file>`,
-   `activity-last-call-<file>`, `activity-last-response-<file>`), so a
-   pane keeps its position while it shows the same call and starts at
-   the top when a new call replaces it.
+   `activity-last-call-<file>` / `activity-last-response-<file>`), so a
+   pane keeps its position while it shows the same call and starts at the
+   top when a new call replaces it.
    The widget serves both paths with one markup (ADR 0017): a legacy
    instance's links open the Attempt log at the Evidence file
    (`log_file_query`), a contract instance's open its Attempt page, whose
-   manifest previews every Evidence file. #}
+   manifest previews every Evidence file. `summary` is the bar summary view
+   model (`cockpit_summaries.ActivitySummary`): a bold lead plus plain rest,
+   or plain text. #}
 {% macro file_link(file) -%}
 {{ log_url }}{% if log_file_query %}?q={{ file | urlencode }}{% endif %}
 {%- endmacro %}
-<span id="{{ summary_id }}" class="activity-sum" hx-swap-oob="true">{% if error %}unavailable{% elif activity.state == "tool" %}<strong>{{ activity.current[-1].evidence.tool }}</strong> running {{ cur_elapsed }}{% elif activity.state == "step" %}<strong>{{ step_label }}</strong> · {{ since_elapsed }}{% elif activity.state == "model" %}model working · {{ since_elapsed }}{% if activity.last_call %} · last: {{ activity.last_call.evidence.tool }}{% endif %}{% else %}no events yet{% endif %}</span>
+<span id="{{ summary_id }}" class="vc-module-sum activity-sum" hx-swap-oob="true">{% if summary.lead %}<strong>{{ summary.lead }}</strong>{% if summary.rest %} {{ summary.rest }}{% endif %}{% else %}{{ summary.text }}{% endif %}</span>
 {% if error %}
 <p class="hint">{{ error }}{% if log_url %} <a href="{{ log_url }}">Open the Attempt log</a>{% endif %}</p>
 {% else %}

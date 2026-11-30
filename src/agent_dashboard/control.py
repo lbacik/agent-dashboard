@@ -8,9 +8,9 @@ authority, and its rejection is harmless and shown with its reason.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 from .config import is_loopback
 
@@ -169,8 +169,14 @@ class ControlAvailability:
 
 
 def control_slug(name: str) -> str:
-    """Stable per-instance slug for the console element ID."""
-    return re.sub(r"[^A-Za-z0-9-]", "-", name)
+    """Stable per-instance slug for cockpit element IDs.
+
+    Percent-encoding (rather than lossy punctuation folding) keeps the
+    slug injective: two instances whose names punctuate identically still
+    get distinct summary/bar IDs, so an out-of-band swap never lands on
+    another instance's module.
+    """
+    return quote(name, safe="")
 
 
 #: Control actions the dashboard offers on live contract instances, in

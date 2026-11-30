@@ -363,6 +363,34 @@ def _row_commands(row) -> tuple:
     return tuple(commands) if commands else ()
 
 
+def _row_commands_summary(row, commands: tuple) -> str:
+    """The collapsed commands text for one fleet row (either path)."""
+    # The legacy telemetry timeline retired with the legacy data path
+    # (ADR 0018): every live row is a contract row, and a row without one
+    # reads an empty timeline ("0 commands").
+    return contract_timeline_summary(commands)
+
+
+def control_module_summary_for(row, request) -> str:
+    """The 01 module bar summary for one fleet row and the signed-in Operator.
+
+    ``Controls unavailable: <reason>`` when the console view model says the
+    composer is unavailable, else the collapsed commands text (stale when the
+    legacy telemetry marks it so). Computed from view models only, so the
+    drawer (static bars) and the console responses (out-of-band bars) share
+    one wording.
+    """
+    from .cockpit_summaries import control_console_summary
+
+    availability = _row_availability(row, request)
+    commands = _row_commands(row)
+    return control_console_summary(
+        unavailable=availability.unavailable,
+        stale=availability.stale_note is not None,
+        commands_summary=_row_commands_summary(row, commands),
+    )
+
+
 #: Card titles and tones per contract Command Record Acknowledgement.
 CONTRACT_ACK_TITLES = {
     "accepted": "Accepted",
@@ -1652,10 +1680,12 @@ async def _status_contract(request, name: str, row, templates, form, gateway):
 
 
 def _composer_context_for(request, name: str, row) -> dict:
-    """The shared template context for every composer render."""
+    """The shared template context for every composer render (any path)."""
+    from .cockpit_summaries import control_console_summary
+
     availability = _row_availability(row, request)
     commands = _row_commands(row)
-    commands_summary = contract_timeline_summary(commands)
+    commands_summary = _row_commands_summary(row, commands)
     return {
         "name": name,
         "slug": control_slug(name),
@@ -1669,6 +1699,11 @@ def _composer_context_for(request, name: str, row) -> dict:
         "commands_url": f"/instances/{quote(name, safe='')}/control/commands",
         "commands": commands,
         "commands_summary": commands_summary,
+        "module_summary": control_console_summary(
+            unavailable=availability.unavailable,
+            stale=availability.stale_note is not None,
+            commands_summary=commands_summary,
+        ),
         "ACTION_COMMANDS": dict(ACTION_COMMANDS),
     }
 
@@ -1728,7 +1763,8 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
             )
         availability = _row_availability(row, request)
         commands = _row_commands(row)
-        commands_summary = contract_timeline_summary(commands)
+        commands_summary = _row_commands_summary(row, commands)
+        from .cockpit_summaries import control_console_summary
         return templates.TemplateResponse(
             request,
             "_control.html",
@@ -1741,6 +1777,11 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 "commands_url": f"/instances/{quote(name, safe='')}/control/commands",
                 "commands": commands,
                 "commands_summary": commands_summary,
+                "module_summary": control_console_summary(
+                    unavailable=availability.unavailable,
+                    stale=availability.stale_note is not None,
+                    commands_summary=commands_summary,
+                ),
                 "ACTION_COMMANDS": dict(ACTION_COMMANDS),
             },
         )
@@ -1780,7 +1821,9 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 status_code=404,
             )
         commands = _row_commands(row)
-        commands_summary = contract_timeline_summary(commands)
+        commands_summary = _row_commands_summary(row, commands)
+        availability = _row_availability(row, request)
+        from .cockpit_summaries import control_console_summary
         return templates.TemplateResponse(
             request,
             "_control_commands.html",
@@ -1789,8 +1832,40 @@ def register_control_routes(app, templates: Jinja2Templates) -> None:
                 "slug": control_slug(name),
                 "commands": commands,
                 "commands_summary": commands_summary,
+                "module_summary": control_console_summary(
+                    unavailable=availability.unavailable,
+                    stale=availability.stale_note is not None,
+                    commands_summary=commands_summary,
+                ),
             },
         )
+
+    def _composer_context(row, name: str, availability) -> dict:
+        """The shared template context for every composer render."""
+        from .cockpit_summaries import control_console_summary
+
+        commands = _row_commands(row)
+        commands_summary = _row_commands_summary(row, commands)
+        return {
+            "name": name,
+            "slug": control_slug(name),
+            "av": availability,
+            "error": None,
+            "review_error": None,
+            "entered_action": None,
+            "entered_n": None,
+            "entered_issue": None,
+            "review_url": f"/instances/{quote(name, safe='')}/control/review",
+            "commands_url": f"/instances/{quote(name, safe='')}/control/commands",
+            "commands": commands,
+            "commands_summary": commands_summary,
+            "module_summary": control_console_summary(
+                unavailable=availability.unavailable,
+                stale=availability.stale_note is not None,
+                commands_summary=commands_summary,
+            ),
+            "ACTION_COMMANDS": dict(ACTION_COMMANDS),
+        }
 
     @app.post("/instances/{name}/control/review", response_class=HTMLResponse)
     async def instance_control_review(request: Request, name: str) -> Response:

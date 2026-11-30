@@ -978,6 +978,33 @@ details.vc-module > summary.vc-module-bar h3 {
   text-transform: inherit;
   color: inherit;
   min-width: 0;
+  flex: none;
+}
+/* Every cockpit module bar carries a live one-line summary next to its
+   label (issue #235), in the same muted single-line ellipsised style the
+   Activity module already used. The span flexes to fill the bar and
+   truncates when it does not fit. `activity-sum` stays as an alias so the
+   Activity markup (which carries both classes) keeps working. */
+details.vc-module > summary.vc-module-bar .vc-module-sum,
+details.vc-module > summary.vc-module-bar .activity-sum {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+/* Bar summaries show only while their module is collapsed (CSS only, no
+   JS): an open module repeats what its body already shows. Hidden spans
+   keep updating out of band, so expanding shows fresh text. A live update
+   never opens or closes a module. */
+details.vc-module[open] > summary.vc-module-bar .vc-module-sum,
+details.vc-module[open] > summary.vc-module-bar .activity-sum {
+  display: none;
 }
 .vc-module-body { padding: 0.7rem; min-width: 0; }
 .vc-module-body > h4:first-child { margin-top: 0; }
@@ -1499,17 +1526,9 @@ tr.fleet-row.stripe-offline:hover td { background: var(--hover); }
 details.activity.vc-module { margin: 0; }
 details.activity > summary.vc-module-bar { padding: 0.45rem 0.7rem; font-size: 0.72rem; align-items: center; }
 details.activity > summary.vc-module-bar .activity-label { font-size: inherit; color: var(--ink); }
-details.activity > summary.vc-module-bar .activity-sum {
-  font-weight: 400;
-  text-transform: none;
-  letter-spacing: 0;
-  font-size: 0.78rem;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-details.activity > summary .activity-sum { color: var(--muted); font-size: 0.85rem; }
+/* The Activity bar summary shares the generic `.vc-module-sum` styling
+   (muted single-line ellipsis) and the collapsed-only rule above; the
+   `activity-sum` class stays as a backwards-compatible alias. */
 .activity-body {
   height: 20rem;
   min-height: 20rem;

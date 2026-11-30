@@ -9,6 +9,12 @@
    regardless of range. The strip and the bar never rely on colour alone:
    every day and every bar segment carries a tooltip naming its outcomes,
    and the legend pairs each colour with its shape glyph and label. #}
+{# The 05 module bar summary, out of band: the drawer bar carries the same
+   id with `hx-preserve`, so the drawer's own refresh keeps the live text
+   while this swap (which has no `hx-preserve` of its own, so the new text
+   is never mistaken for a preserved node) updates it in place. No
+   `<details>` is ever re-rendered. #}
+{% if stats_summary is defined %}<span id="{{ slot_id }}-sum" class="vc-module-sum" hx-swap-oob="true">{{ stats_summary }}</span>{% endif %}
 <div class="stats-card" data-range-query="{{ spec.query }}">
   <div class="stats-head">
     <a class="stats-title" href="/instances/{{ name | urlencode }}/history?{{ spec.query }}">Attempt history →</a>

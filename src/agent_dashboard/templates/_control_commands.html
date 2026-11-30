@@ -2,4 +2,5 @@
    summary out of band, so a refresh never opens or closes the `<details>`.
    This fragment holds no `<details>` of its own. #}
 <span id="ctl-timeline-summary-{{ slug }}" class="ctl-timeline-sum" hx-swap-oob="true">{{ commands_summary }}</span>
+{% if module_summary is defined %}<span id="control-{{ slug }}-sum" class="vc-module-sum" hx-swap-oob="true">{{ module_summary }}</span>{% endif %}
 {% include "_control_commands_list.html" %}
