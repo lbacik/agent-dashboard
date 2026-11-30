@@ -28,6 +28,7 @@ from test_web import fresh_snapshot, load_snapshot
 from agent_dashboard.app import create_app
 from agent_dashboard.collector import run_cycle
 from agent_dashboard.config import Settings
+from agent_dashboard.contract_actions import ActionMember, TimelineAction
 from agent_dashboard.contract_activity import (
     fetch_members,
     parse_export_members,
@@ -47,6 +48,15 @@ from agent_dashboard.gateway import (
 LEGACY_CID = "aaa111"
 CONTRACT_CID = "bbb222"
 ATTEMPT = "2026-11-06T08:50:00.000000Z"
+
+
+@pytest.fixture(autouse=True)
+def _forget_action_modes():
+    from agent_dashboard.contract_activity import clear_action_modes
+
+    clear_action_modes()
+    yield
+    clear_action_modes()
 
 
 def _fig(value, unit, basis="measured", reason=None) -> dict:
@@ -908,6 +918,344 @@ def test_fetch_members_retries_a_torn_read_once():
     result = asyncio.run(fetch_members(fetch, ["events.jsonl"]))
     assert result.ok
     assert replies == []
+
+
+# --- Activity from 1.2 manifest action fields (both backends) ----------------
+#
+# The archive is backend-neutral since contract 1.2: the same pinned
+# ``attempts-show-tool-calls`` manifest drives Now / Last call on a
+# simple-coding-agent snapshot and on a coding-agent snapshot.
+
+
+def _pinned_show_exec() -> ControlExec:
+    """The pinned 1.2 ``attempts-show-tool-calls`` fixture as a show exec."""
+    from agent_operator_contract import documents
+
+    fixture = documents.load_fixture("attempts-show-tool-calls")
+    assert fixture["exit_code"] == 0
+    return ControlExec(
+        stdout=fixture["stdout"].encode(), stderr=b"", returncode=0
+    )
+
+
+def _pinned_members() -> dict[str, bytes]:
+    """Small member bytes for every artifact path the pinned show names."""
+    return {
+        "artifacts/0001_tool_call.json": json.dumps(
+            {"command": "rg --files", "description": "List files"}
+        ).encode(),
+        "artifacts/0002_tool_result.json": json.dumps(
+            {"stdout": "src/a.py\nsrc/b.py\n", "stderr": "", "interrupted": False}
+        ).encode(),
+        "artifacts/0003_model_output.json": json.dumps(
+            {"text": "Two modules found."}
+        ).encode(),
+        "artifacts/0004_tool_call.json": json.dumps(
+            {"pattern": "TODO", "description": "Find todos"}
+        ).encode(),
+        "artifacts/0005_tool_result.json": json.dumps(
+            {"stdout": "src/a.py:1: TODO x\n", "stderr": "", "interrupted": False}
+        ).encode(),
+        "artifacts/0006_model_output.json": json.dumps({"text": "One todo."}).encode(),
+        "artifacts/0007_tool_call.json": json.dumps(
+            {"command": "uv run pytest -q", "description": "Run full test suite"}
+        ).encode(),
+    }
+
+
+def _client_with_pinned_archive(*, backend: str):
+    """A running contract instance whose archive is the pinned 1.2 fixture."""
+    from agent_operator_contract import documents
+
+    at = time.time()
+    name = "simple" if backend == "simple-coding-agent" else "coding"
+    if backend == "simple-coding-agent":
+        contract = _contract_result(now=at)
+    else:
+        contract = json.loads(documents.load_fixture("status-active")["stdout"])[
+            "result"
+        ]
+    attempt_id = contract["current_attempt"]["attempt_id"]
+    gateway = FakeGateway(
+        [
+            ManagedInstance(
+                name,
+                CONTRACT_CID,
+                "running",
+                path=CONTRACT_PATH,
+                instance=name,
+                exec_user="agent",
+                backend=backend,
+            )
+        ]
+    )
+    gateway.set_contract_snapshot(CONTRACT_CID, contract)
+    state = FleetState()
+    asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=at))
+    gateway.set_contract_attempt_show(CONTRACT_CID, attempt_id, _pinned_show_exec())
+    gateway.set_contract_archive(CONTRACT_CID, attempt_id, _pinned_members())
+    app = create_app(
+        state=state,
+        settings=Settings(poll_interval=5.0),
+        gateway=gateway,
+        start_poller=False,
+    )
+    return TestClient(app, base_url="http://localhost"), gateway, name, attempt_id
+
+
+def _activity_uses_manifest_actions(body: str, gateway: FakeGateway) -> None:
+    # The latest dated action is the lone Bash call: awaiting its result.
+    assert 'class="activity-now activity-now-tool"' in body
+    assert "<strong>Bash</strong> running" in body
+    assert "uv run pytest -q" in body
+    # Last call is the latest dated complete pair (Grep), exactly paired.
+    assert "Last call" in body
+    assert "Grep" in body
+    assert "TODO" in body
+    assert "paired by order" not in body
+    # Two execs: a fresh complete show, then one multi-member export.
+    assert len(gateway.contract_show_calls) == 1
+    assert [call[3] for call in gateway.contract_members_calls] == [
+        (
+            "artifacts/0007_tool_call.json",
+            "artifacts/0004_tool_call.json",
+            "artifacts/0005_tool_result.json",
+            "artifacts/0006_model_output.json",
+        ),
+    ]
+
+
+def test_activity_reads_manifest_actions_on_simple_coding_agent():
+    client, gateway, name, _ = _client_with_pinned_archive(
+        backend="simple-coding-agent"
+    )
+    body = client.get(f"/instances/{name}/activity").text
+    _activity_uses_manifest_actions(body, gateway)
+
+
+def test_activity_reads_manifest_actions_on_coding_agent():
+    client, gateway, name, _ = _client_with_pinned_archive(backend="coding-agent")
+    body = client.get(f"/instances/{name}/activity").text
+    _activity_uses_manifest_actions(body, gateway)
+
+
+def test_activity_remembers_fallback_archives_without_action_fields():
+    """A 1.0 show keeps the events path (and its heuristic labels)."""
+    client, gateway = _make_client()
+    gateway.set_contract_archive(CONTRACT_CID, ATTEMPT, ARCHIVE)
+    body = client.get("/instances/web-0/activity").text
+    assert "<strong>Bash</strong>" in body
+    # The show named no action fields, so the events path ran instead.
+    assert gateway.contract_show_calls != []
+    assert ("events.jsonl",) in [call[3] for call in gateway.contract_members_calls]
+
+
+def _show_without_actions(contract: str) -> ControlExec:
+    """The pinned show reduced to its events entry, under ``contract``."""
+    payload = json.loads(_pinned_show_exec().stdout)
+    payload["contract"] = contract
+    payload["result"]["manifest"] = [
+        entry
+        for entry in payload["result"]["manifest"]
+        if entry["kind"] not in ("tool_call", "tool_result", "model_output")
+    ]
+    return ControlExec(stdout=json.dumps(payload).encode(), stderr=b"", returncode=0)
+
+
+def test_activity_remembers_a_1_0_show_and_skips_the_next_show():
+    client, gateway, name, attempt_id = _client_with_pinned_archive(
+        backend="simple-coding-agent"
+    )
+    gateway.set_contract_attempt_show(
+        CONTRACT_CID, attempt_id, _show_without_actions("1.0")
+    )
+    client.get(f"/instances/{name}/activity")
+    client.get(f"/instances/{name}/activity")
+    assert len(gateway.contract_show_calls) == 1
+
+
+def test_activity_rechecks_a_1_2_show_without_action_entries_yet():
+    """An early 1.2 refresh with no actions never pins the heuristic path."""
+    client, gateway, name, attempt_id = _client_with_pinned_archive(
+        backend="simple-coding-agent"
+    )
+    gateway.set_contract_attempt_show(
+        CONTRACT_CID, attempt_id, _show_without_actions("1.2")
+    )
+    client.get(f"/instances/{name}/activity")
+    # The actions appear: the next refresh reads them from a fresh show.
+    gateway.set_contract_attempt_show(CONTRACT_CID, attempt_id, _pinned_show_exec())
+    body = client.get(f"/instances/{name}/activity").text
+    assert len(gateway.contract_show_calls) == 2
+    assert "<strong>Bash</strong> running" in body
+    assert "paired by order" not in body
+
+
+def test_activity_never_runs_a_duplicated_call_id_from_the_manifest():
+    client, gateway, name, attempt_id = _client_with_pinned_archive(
+        backend="coding-agent"
+    )
+    payload = json.loads(_pinned_show_exec().stdout)
+    manifest = payload["result"]["manifest"]
+    duplicate = dict(next(e for e in manifest if e.get("call_id") == "toolu_03"))
+    duplicate.update(
+        at="2026-11-21T09:04:00Z",
+        path="artifacts/0008_tool_call.json",
+        sha256="d2" + "0" * 62,
+    )
+    manifest.append(duplicate)
+    gateway.set_contract_attempt_show(
+        CONTRACT_CID,
+        attempt_id,
+        ControlExec(stdout=json.dumps(payload).encode(), stderr=b"", returncode=0),
+    )
+    body = client.get(f"/instances/{name}/activity").text
+    assert "activity-now-tool" not in body
+    assert "running" not in body
+
+
+# --- find_manifest_activity units -------------------------------------------
+
+
+def _manifest_action(
+    position: int,
+    *,
+    call_id: str | None = None,
+    timestamp: str = "",
+    output: bool = False,
+    duplicate: bool = False,
+) -> TimelineAction:
+    """One synthetic 1.2-style action for the widget units below."""
+
+    def member(path: str, kind: str, role: str) -> ActionMember:
+        return ActionMember(
+            path=path,
+            kind=kind,
+            role=role,
+            tool="Bash",
+            timestamp_text=timestamp,
+            source="manifest",
+        )
+
+    if output:
+        return TimelineAction(
+            key=f"a{position}",
+            output=member(f"o{position}.json", "model_output", "output"),
+            timestamp_text=timestamp,
+            order=position,
+        )
+    if call_id is None:
+        return TimelineAction(
+            key=f"a{position}",
+            result=member(f"r{position}.json", "tool_result", "result"),
+            timestamp_text=timestamp,
+            order=position,
+        )
+    action = TimelineAction(
+        key=f"a{position}",
+        call=member(f"c{position}.json", "tool_call", "call"),
+        timestamp_text=timestamp,
+        order=position,
+    )
+    if not duplicate:
+        action = TimelineAction(
+            key=action.key,
+            call=action.call,
+            result=member(f"r{position}.json", "tool_result", "result"),
+            paired_exact=True,
+            timestamp_text=timestamp,
+            order=position,
+        )
+    return action
+
+
+def test_manifest_activity_unmatched_call_awaits_its_result():
+    from agent_dashboard.contract_activity import find_manifest_activity
+
+    activity = find_manifest_activity(
+        (
+            _manifest_action(
+                0, call_id="c1", timestamp="2026-11-21T09:00:01Z", duplicate=True
+            ),
+            _manifest_action(
+                1, call_id="c2", timestamp="2026-11-21T09:00:05Z", duplicate=True
+            ),
+        )
+    )
+    assert activity.state == "tool"
+    assert activity.current and activity.current[0].event == "tool_call"
+
+
+def test_manifest_activity_never_runs_on_results_or_ambiguous_ids():
+    from agent_dashboard.contract_actions import TimelineAction
+    from agent_dashboard.contract_activity import find_manifest_activity
+
+    only_result = find_manifest_activity((_manifest_action(0, timestamp=""),))
+    assert only_result.state == "model"
+    assert only_result.current == ()
+    paired = _manifest_action(0, call_id="c1", timestamp="2026-11-21T09:00:01Z")
+    ambiguous = TimelineAction(
+        key="a1",
+        call=paired.call,
+        result=paired.result,
+        paired_exact=False,
+        heuristic=False,
+        timestamp_text="2026-11-21T09:00:09Z",
+        order=1,
+    )
+    activity = find_manifest_activity((paired, ambiguous))
+    assert activity.state == "model"
+    assert activity.current == ()
+
+
+def test_manifest_activity_never_runs_on_a_duplicated_call_id():
+    """A duplicated call_id built by build_id_actions never reads as running."""
+    from agent_dashboard.contract_actions import build_id_actions
+    from agent_dashboard.contract_activity import find_manifest_activity
+    from agent_dashboard.contract_attempt import ContractManifestEntry
+
+    def entry(kind: str, path: str, index: int, at: str) -> ContractManifestEntry:
+        return ContractManifestEntry(
+            kind=kind,
+            path=path,
+            size=10,
+            media_type="application/json",
+            sha256="ab" * 32,
+            size_text="10 B",
+            at=at,
+            call_id="c1",
+            tool="Bash",
+            index=index,
+        )
+
+    actions, _ = build_id_actions(
+        (
+            entry("tool_call", "a.json", 0, "2026-11-21T09:00:01Z"),
+            entry("tool_call", "b.json", 1, "2026-11-21T09:00:05Z"),
+        )
+    )
+    assert len(actions) == 2
+    assert all(action.call is not None and action.result is None for action in actions)
+    activity = find_manifest_activity(actions)
+    assert activity.state == "model"
+    assert activity.current == ()
+
+
+def test_manifest_activity_marks_time_unknown_without_a_dated_pair():
+    from agent_dashboard.contract_activity import find_manifest_activity
+
+    activity = find_manifest_activity(
+        (_manifest_action(0, call_id="c1", timestamp=""),)
+    )
+    assert activity.state == "model"
+    assert activity.time_unknown is True
+    assert activity.last_call is not None
+
+
+def test_manifest_activity_empty_without_actions():
+    from agent_dashboard.contract_activity import find_manifest_activity
+
+    assert find_manifest_activity(()).state == "empty"
 
 
 # --- Cache hit rate: the backend's figure wins over the main cell ---------

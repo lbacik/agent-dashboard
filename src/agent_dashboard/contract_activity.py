@@ -37,7 +37,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .attempt_log import LogEvent, read_log_event
+from .activity import Activity, parse_ts
+from .attempt_log import EvidenceRef, LogEvent, read_log_event
+from .contract_actions import TimelineAction
 from .contract_attempt import extract_export_member, parse_contract_attempt_export
 
 #: The archive member holding the attempt's events (contract-required name).
@@ -227,6 +229,243 @@ def read_transcript(data: bytes) -> TranscriptActivity:
                 add(at, "tool_result", f"{tool} [{call_thread}] -> {file}")
             add(at, "model_request", "")
     return TranscriptActivity(tuple(rows), files)
+
+
+#: Remembered per-attempt action mode: True reads Now / Last call from the
+#: 1.2 manifest action fields, False keeps the 1.0/1.1 event parsers. Bounded
+#: so a long-lived dashboard never grows it without limit.
+_ACTION_MODES: dict[tuple[str, str], bool] = {}
+_ACTION_MODE_LIMIT = 256
+
+
+def known_action_mode(instance: str, attempt_id: str) -> bool | None:
+    """The remembered action mode for one attempt, or None when unseen."""
+    try:
+        return _ACTION_MODES.get((instance, attempt_id))
+    except TypeError:
+        return None
+
+
+def remember_action_mode(instance: str, attempt_id: str, action: bool) -> None:
+    """Remember one attempt's action mode, evicting the oldest first."""
+    try:
+        key = (instance, attempt_id)
+    except TypeError:
+        return
+    if key not in _ACTION_MODES and len(_ACTION_MODES) >= _ACTION_MODE_LIMIT:
+        _ACTION_MODES.pop(next(iter(_ACTION_MODES)))
+    _ACTION_MODES[key] = bool(action)
+
+
+def clear_action_modes() -> None:
+    """Forget every remembered action mode (tests only)."""
+    _ACTION_MODES.clear()
+
+
+def _manifest_event(
+    seq: int, event: str, member: Any, timestamp_text: str
+) -> LogEvent:
+    """One synthetic legacy row for a 1.2 action member.
+
+    The tool and conversation/origin travel in the Evidence reference (the
+    file is the manifest path), so the shared panes and previews render
+    unchanged. Never raises.
+    """
+    try:
+        tool = member.tool if isinstance(member.tool, str) else ""
+        conversation = (
+            member.conversation if isinstance(member.conversation, str) else ""
+        )
+        path = member.path if isinstance(member.path, str) else ""
+    except AttributeError:
+        tool, conversation, path = "", "", ""
+    thread = "main" if conversation in ("", "main") else f"subagent:{conversation}"
+    try:
+        stamp = parse_ts(timestamp_text)
+        time_text = timestamp_text[11:19] if len(timestamp_text) >= 19 else ""
+    except Exception:
+        stamp, time_text = None, ""
+    return LogEvent(
+        seq=seq,
+        timestamp_text=timestamp_text if stamp is not None else "",
+        time_text=time_text if stamp is not None else "",
+        level="INFO",
+        level_known=True,
+        event=event,
+        detail=f"{tool} [{thread}] -> {path}".strip(),
+        evidence=EvidenceRef(tool=tool, thread=thread, file=path),
+    )
+
+
+def _action_order(action: TimelineAction) -> tuple[int, Any, int]:
+    """Selection order: dated actions by time, undated after in source order.
+
+    Undated actions sort last for display and are not thereby newest: they
+    only decide Now / Last call when nothing is dated.
+    """
+    try:
+        moment = parse_ts(action.timestamp_text)
+    except Exception:
+        moment = None
+    if moment is None:
+        return (0, 0, action.order)
+    try:
+        stamp = moment.timestamp()
+    except Exception:
+        return (0, 0, action.order)
+    return (1, stamp, action.order)
+
+
+def _lone_call_is_ambiguous(actions: Sequence[TimelineAction], member: Any) -> bool:
+    """Whether a lone call's ID is shared, so it must never read as running.
+
+    An unambiguous unmatched call may show as awaiting its result, but a
+    duplicated ``call_id`` (more than one call entry, or a result entry that
+    never paired) is never a running call. Members without a manifest entry
+    or ID carry no pairing signal and read as unambiguous; an entry whose
+    duplicated ``call_id`` was quarantined while parsing the manifest stays
+    ambiguous although it no longer carries the ID. Never raises.
+    """
+    try:
+        entry = member.entry
+        if entry is not None and entry.call_id_ambiguous is True:
+            return True
+        call_id = entry.call_id if entry is not None else ""
+    except Exception:
+        return False
+    if not isinstance(call_id, str) or not call_id:
+        return False
+    calls = 0
+    results = 0
+    try:
+        for action in actions:
+            if not isinstance(action, TimelineAction):
+                continue
+            for role_member in (action.call, action.result):
+                try:
+                    other = role_member.entry if role_member is not None else None
+                    other_id = other.call_id if other is not None else ""
+                except Exception:
+                    continue
+                if other_id == call_id:
+                    if role_member is action.call:
+                        calls += 1
+                    else:
+                        results += 1
+    except Exception:
+        return False
+    return not (calls == 1 and results == 0)
+
+
+def find_manifest_activity(actions: Sequence[TimelineAction]) -> Activity:
+    """Derive the widget state from 1.2 manifest actions, exactly paired.
+
+    The latest dated action (source-order tie-break) decides Now: an
+    unambiguous unmatched call reads as awaiting result, a paired call or a
+    model output means no active call was observed. An unmatched result is
+    never a running call. Last call is the latest dated complete uniquely
+    paired call by call time; with no dated pair the latest complete pair in
+    source order wins with ``time_unknown`` set. No actions means no activity
+    observed. Never raises.
+    """
+    try:
+        ordered = tuple(
+            action for action in actions if isinstance(action, TimelineAction)
+        )
+    except TypeError:
+        return Activity("empty")
+    if not ordered:
+        return Activity("empty")
+    try:
+        latest = max(ordered, key=_action_order)
+    except Exception:
+        return Activity("empty")
+    seq = 0
+
+    def _row(event: str, member: Any, timestamp_text: str) -> LogEvent:
+        nonlocal seq
+        seq += 1
+        return _manifest_event(seq, event, member, timestamp_text)
+
+    if (
+        latest.call is not None
+        and latest.result is None
+        and not _lone_call_is_ambiguous(ordered, latest.call)
+    ):
+        current = (_row("tool_call", latest.call, latest.call.timestamp_text),)
+        since: LogEvent | None = current[0]
+        state = "tool"
+    elif latest.result is not None and latest.call is None:
+        current = ()
+        since = _row("tool_result", latest.result, latest.result.timestamp_text)
+        state = "model"
+    else:
+        current = ()
+        anchor = latest.output or latest.call or latest.result
+        since = (
+            _row(
+                "model_response" if latest.output is not None else "tool_call",
+                anchor,
+                latest.timestamp_text,
+            )
+            if anchor is not None
+            else None
+        )
+        state = "model"
+    complete = [
+        action
+        for action in ordered
+        if action.paired_exact
+        and action.call is not None
+        and action.result is not None
+    ]
+    last_call_event: LogEvent | None = None
+    last_result_event: LogEvent | None = None
+    time_unknown = False
+    if complete:
+        try:
+            dated = [
+                action
+                for action in complete
+                if parse_ts(action.call.timestamp_text) is not None  # type: ignore[union-attr]
+            ]
+        except Exception:
+            dated = []
+        if dated:
+            try:
+                pick = max(
+                    dated,
+                    key=lambda action: (
+                        parse_ts(action.call.timestamp_text).timestamp(),  # type: ignore[union-attr]
+                        action.order,
+                    ),
+                )
+            except Exception:
+                pick = None
+        else:
+            try:
+                pick = max(complete, key=lambda action: action.order)
+            except Exception:
+                pick = None
+            time_unknown = pick is not None
+        if pick is not None:
+            last_call_event = _row("tool_call", pick.call, pick.call.timestamp_text)  # type: ignore[union-attr]
+            last_result_event = _row(  # type: ignore[union-attr]
+                "tool_result", pick.result, pick.result.timestamp_text
+            )
+    outputs = [action for action in ordered if action.output is not None]
+    message_event: LogEvent | None = None
+    if outputs:
+        try:
+            newest = max(outputs, key=_action_order)
+        except Exception:
+            newest = None
+        if newest is not None and newest.output is not None:
+            message_event = _row(
+                "model_response", newest.output, newest.output.timestamp_text
+            )
+    return Activity(state, current, since, last_call_event, last_result_event,
+                    message_event, time_unknown)
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,8 @@
 {% if error %}
 <p class="banner" role="alert">{{ error }}</p>
 {% elif kind == "binary" %}
+{# Provenance: manifest-backed slots below are verified against the
+   manifest sha256; transcript fragments name their verified source. #}
 <div class="evidence-preview">
   <div class="evidence-bar">
     <span class="evidence-size">{{ filename }} · {{ media_type }}</span>
@@ -33,6 +35,11 @@
 </div>
 {% else %}
 <div class="evidence-preview">
+  {% if provenance %}
+  <p class="hint">{{ provenance }}</p>
+  {% else %}
+  <p class="hint">Verified against the archive manifest sha256.</p>
+  {% endif %}
   <div class="evidence-bar">
     <span class="evidence-size">{{ size_text }}</span>
     <a href="{{ download_url }}">download</a>

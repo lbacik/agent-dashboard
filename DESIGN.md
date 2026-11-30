@@ -110,7 +110,7 @@ rail item with its budget bar, the fleet matrix row with its Budget, Main
 context, Turns and Cache hit rate cells, the cockpit's six numbered
 modules in their columns (04 with the same Main context block and Spend
 by origin table), and the Activity widget's Now / Last call panes
-(ADR 0017). Only the data source differs: the legacy path, which reports
+(ADR 0017, ADR 0018). Only the data source differs: the legacy path, which reports
 no Usable Threshold, Handoff Threshold or per-origin spend, renders those
 elements as `unknown` / `not applicable` with the same fallback lines.
 Adding, removing or renaming a view element means changing it on both
@@ -122,6 +122,22 @@ at or after `identity.process_started_at` (the same check as the Status
 headline and the attention rank). A Halt from an earlier process stays visible
 only as history in the drawer's Last halt section. The legacy path records no
 Halt, so its Last cells show only the last finished attempt.
+
+## Contract Attempt timeline
+
+The contract Attempt page renders one merged timeline, like the legacy
+Attempt page: Contract Events plus tool-call / model-output artifact actions
+ordered by time (events before actions at a tie, undated rows last in source
+order), server-paged at 200 rows with the shared level, event and text
+filters. Each action row shows the tool, conversation and origin tags when
+supplied, and an "open" action; call and result open together in slots under
+the row. Exact `call_id` pairs carry no pairing note; heuristic fallback
+pairs (`paired by order`) do. The archive manifest sits below the timeline
+in a closed `<details>` section listing only the files no action refers to,
+with a complete-manifest download link. Every artifact preview is verified
+per slot against its manifest `sha256` with a 256 KiB cap naming the true
+size; one slot failure renders inline in that slot and leaves the sibling
+intact.
 
 ## Instrument chrome (prototype variant C)
 

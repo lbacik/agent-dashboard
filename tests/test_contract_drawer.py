@@ -17,6 +17,7 @@ import copy
 import json
 import time
 
+import pytest
 from contract_replay import ReplayProcessRunner
 from fastapi.testclient import TestClient
 
@@ -70,6 +71,15 @@ def _instance(name: str = "web-1", container: str = "abc123") -> ManagedInstance
    )
 
 
+@pytest.fixture(autouse=True)
+def _forget_action_modes():
+    from agent_dashboard.contract_activity import clear_action_modes
+
+    clear_action_modes()
+    yield
+    clear_action_modes()
+
+
 def _export_failure(attempt_id: str = "#42/1") -> dict:
     """One failed ``attempts export events.jsonl`` reply (archive unreadable)."""
     envelope = {
@@ -81,6 +91,55 @@ def _export_failure(attempt_id: str = "#42/1") -> dict:
         "argv": ["--contract", "1", "attempts", "export", attempt_id, "--path", "events.jsonl"],
         "exit_code": 1,
         "stdout": json.dumps(envelope).encode(),
+        "stderr": b"",
+    }
+
+
+def _show_without_links(attempt_id: str = "#42/1") -> dict:
+    """One 1.0 ``attempts show`` reply: the manifest names no action fields.
+
+    The Activity widget reads the show first; without link fields it
+    remembers the 1.0/1.1 mode and falls back to the events path.
+    """
+    return {
+        "argv": ["--contract", "1", "attempts", "show", attempt_id],
+        "exit_code": 0,
+        "stdout": json.dumps(
+            {
+                "contract": "1.0",
+                "ok": True,
+                "result": {
+                    "attempt": {
+                        "attempt_id": attempt_id,
+                        "issue": {"number": 42, "title": "Add CSV export"},
+                        "started_at": "2026-11-06T08:50:00Z",
+                        "finished_at": None,
+                        "lifecycle_state": "running",
+                        "attention_required": False,
+                        "sealed": False,
+                        "sealed_at": None,
+                        "outcome": None,
+                        "delivery": None,
+                    },
+                    "manifest": [
+                        {
+                            "kind": "events",
+                            "path": "events.jsonl",
+                            "size": 9120,
+                            "media_type": "application/x-ndjson",
+                            "sha256": "9f2c" + "0" * 60,
+                        },
+                        {
+                            "kind": "transcript",
+                            "path": "transcript.jsonl",
+                            "size": 2210431,
+                            "media_type": "application/x-ndjson",
+                            "sha256": "4b1d" + "0" * 60,
+                        },
+                    ],
+                },
+            }
+        ).encode(),
         "stderr": b"",
     }
 
@@ -641,7 +700,7 @@ def test_activity_shows_phase_last_activity_and_attempt_events():
     client = _replay_client(
         [_result("status-active")],
         now=time.time(),
-        extra=[_export_failure(), _export_failure()],
+        extra=[_show_without_links(), _export_failure(), _export_failure()],
     )
     body = client.get("/instances/web-0/activity").text
     assert body is not None
@@ -663,7 +722,7 @@ def test_activity_summary_names_phase():
     client = _replay_client(
         [_result("status-active")],
         now=time.time(),
-        extra=[_export_failure(), _export_failure()],
+        extra=[_show_without_links(), _export_failure(), _export_failure()],
     )
     body = client.get("/instances/web-0/activity").text
     assert 'hx-swap-oob="true"' in body
@@ -697,7 +756,9 @@ def test_activity_attempt_scoped_events_only():
         },
     ]
     client = _replay_client(
-        [result], now=time.time(), extra=[_export_failure(), _export_failure()]
+        [result],
+        now=time.time(),
+        extra=[_show_without_links(), _export_failure(), _export_failure()],
     )
     body = client.get("/instances/web-0/activity").text
     assert "claimed issue #42" in body

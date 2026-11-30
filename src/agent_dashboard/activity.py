@@ -41,6 +41,7 @@ class Activity:
     last_call: LogEvent | None = None
     last_result: LogEvent | None = None
     last_message: LogEvent | None = None
+    time_unknown: bool = False
 
 
 def turn_pairs(events: tuple[LogEvent, ...]) -> dict[int, int]:
