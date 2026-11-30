@@ -8,8 +8,8 @@ Vocabulary: Managed instance, Reach.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
 import time
+from datetime import UTC, datetime, timedelta
 
 from test_overview import make_overview_client, two_instance_pages
 

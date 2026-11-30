@@ -121,6 +121,11 @@ ALLOWED_HOSTS = {"localhost", "127.0.0.1"}
 SSE_RETRY_MS = 3000
 SSE_HEARTBEAT_S = 15.0
 
+#: Preview cap for one Evidence file in the Activity widget: the widget
+#: shows the head of each file with a truncation flag. Matches the value
+#: the legacy activity cache used (``create_app`` local on main).
+ACTIVITY_EVIDENCE_CAP = 16 * 1024
+
 
 def format_sse_event(event: str, data: str) -> str:
     """Format one server-sent event; multiline data gets a `data:` prefix per line."""
@@ -1029,6 +1034,7 @@ def create_app(
             "error": None,
             "capped": False,
             "cap": cfg.contract_history_cap,
+            "contract": True,
         }
 
         def page() -> Response:
@@ -1724,8 +1730,8 @@ def create_app(
                 f"Unknown Managed instance {name!r}: it is unknown or was removed.",
                 status_code=404,
             )
-        if not is_contract_row(row):
-            return PlainTextResponse(LEGACY_ATTEMPT_MESSAGE, status_code=404)
+        if not is_readable_contract_row(row):
+            return PlainTextResponse(UNSUPPORTED_ROW_MESSAGE, status_code=404)
         try:
             validate_attempt_id_shape(attempt_id)
         except ValueError as exc:
@@ -1848,8 +1854,8 @@ def create_app(
             return fragment(
                 f"Unknown Managed instance {name!r}: it is unknown or was removed."
             )
-        if not is_contract_row(row):
-            return fragment(LEGACY_ATTEMPT_MESSAGE, status=404)
+        if not is_readable_contract_row(row):
+            return fragment(UNSUPPORTED_ROW_MESSAGE, status=404)
         try:
             validate_attempt_id_shape(attempt_id)
         except ValueError as exc:

@@ -19,11 +19,9 @@ from agent_dashboard.gateway import (
     AGENT_USER,
     ControlBusyError,
     ControlExec,
-    ControlTimeoutError,
     GatewayError,
     ManagedInstance,
     OfflineInspect,
-    TelemetryExec,
     argv_contract_attempts_export,
     argv_contract_attempts_export_members,
     argv_contract_attempts_show,
@@ -36,7 +34,7 @@ from agent_dashboard.gateway import (
     argv_offline_status,
 )
 
-DEFAULT_SCRIPT = TelemetryExec(stdout=b"", returncode=2)
+DEFAULT_SCRIPT = ControlExec(stdout=b"", stderr=b"", returncode=2)
 
 
 class FakeGateway:
@@ -64,7 +62,7 @@ class FakeGateway:
         ] = {}
         self.offline_show_calls: list[tuple[str, str, str]] = []
         self.offline_export_calls: list[tuple[str, str, str, str]] = []
-        self._scripts: dict[str, TelemetryExec | Exception] = {}
+        self._scripts: dict[str, ControlExec | Exception] = {}
         self._contract_attempts_pages: dict[
             tuple[str, str | None], object
         ] = {}
@@ -102,8 +100,8 @@ class FakeGateway:
         self, container_id: str, stdout: bytes, returncode: int = 0
     ) -> None:
         """Script one contract ``status`` poll reply: reported, never raised."""
-        self._scripts[f"contract:{container_id}"] = TelemetryExec(
-            stdout=stdout, returncode=returncode
+        self._scripts[f"contract:{container_id}"] = ControlExec(
+            stdout=stdout, stderr=b"", returncode=returncode
         )
 
     def set_contract_snapshot(self, container_id: str, snapshot: dict) -> None:
@@ -384,7 +382,7 @@ class FakeGateway:
 
     async def contract_status(
         self, container_id: str, exec_user: str
-    ) -> TelemetryExec:
+    ) -> ControlExec:
         """One scripted contract ``status`` poll, recorded with its exec user."""
         self.contract_calls.append((container_id, exec_user))
         scripted = self._scripts.get(
@@ -392,7 +390,7 @@ class FakeGateway:
         )
         if isinstance(scripted, Exception):
             raise scripted
-        assert isinstance(scripted, TelemetryExec)
+        assert isinstance(scripted, ControlExec)
         return scripted
 
     def set_contract_attempts(
@@ -534,7 +532,7 @@ class FakeGateway:
         limit: int = 100,
         before: str | None = None,
         timeout: float | None = None,
-    ) -> TelemetryExec:
+    ) -> ControlExec:
         """One scripted ``attempts list`` page for a contract instance.
 
         Calls are recorded with their page size and cursor; unscripted
@@ -547,7 +545,7 @@ class FakeGateway:
         )
         scripted = self._contract_attempts_pages.get((container_id, before))
         if scripted is None:
-            return TelemetryExec(
+            return ControlExec(
                 stdout=json.dumps(
                     {
                         "contract": "1.0",
@@ -555,23 +553,28 @@ class FakeGateway:
                         "result": {"attempts": [], "next_cursor": None},
                     }
                 ).encode(),
+                stderr=b"",
                 returncode=0,
             )
         if isinstance(scripted, Exception):
             raise scripted
-        if isinstance(scripted, TelemetryExec):
+        if isinstance(scripted, ControlExec):
             return scripted
         if isinstance(scripted, bytes):
-            return TelemetryExec(stdout=scripted, returncode=0)
+            return ControlExec(stdout=scripted, stderr=b"", returncode=0)
         if isinstance(scripted, tuple):
             payload, returncode = scripted
             if isinstance(payload, bytes):
-                return TelemetryExec(stdout=payload, returncode=returncode)
-            return TelemetryExec(
-                stdout=json.dumps(payload).encode(), returncode=returncode
+                return ControlExec(
+                    stdout=payload, stderr=b"", returncode=returncode
+                )
+            return ControlExec(
+                stdout=json.dumps(payload).encode(),
+                stderr=b"",
+                returncode=returncode,
             )
-        return TelemetryExec(
-            stdout=json.dumps(scripted).encode(), returncode=0
+        return ControlExec(
+            stdout=json.dumps(scripted).encode(), stderr=b"", returncode=0
         )
 
     def set_contract_attempt_show(
@@ -733,204 +736,4 @@ class FakeGateway:
             return ControlExec(stdout=b"", stderr=b"", returncode=1)
         if isinstance(scripted, Exception):
             raise scripted
-        return scripted
-
-    async def attempt_history(self, container_id: str) -> TelemetryExec:
-        """One scripted history exec; unscripted IDs report an empty log."""
-        self.history_calls.append(container_id)
-        delay = self.history_delays.get(container_id, self.history_delay)
-        if delay:
-            await asyncio.sleep(delay)
-        scripted = self._histories.get(
-            container_id,
-            TelemetryExec(
-                stdout=json.dumps(
-                    {
-                        "layout": "attempt-logs/v1",
-                        "attempts": [],
-                        "active_started_at": None,
-                        "unreadable": 0,
-                    }
-                ).encode(),
-                returncode=0,
-            ),
-        )
-        if isinstance(scripted, Exception):
-            raise scripted
-        return scripted
-
-    async def attempt_events(
-        self, container_id: str, issue: int | str, started: str
-    ) -> TelemetryExec:
-        """One scripted events exec; unscripted IDs report an empty payload."""
-        self.events_calls.append((container_id, str(issue), started))
-        scripted = self._events.get(
-            container_id,
-            TelemetryExec(
-                stdout=json.dumps(
-                    {
-                        "layout": "attempt-events/v1",
-                        "issue": 98,
-                        "started": "2026-09-27T16-33-43.385090Z",
-                        "attempt": {"outcome": "complete"},
-                        "events": [],
-                        "total_events": 0,
-                        "unreadable": 0,
-                        "truncated": False,
-                    }
-                ).encode(),
-                returncode=0,
-            ),
-        )
-        if isinstance(scripted, Exception):
-            raise scripted
-        return scripted
-
-    async def attempt_log(
-        self, container_id: str, issue: int | str, started: str
-    ) -> TelemetryExec:
-        """One scripted full-log read; unscripted IDs report an empty stream."""
-        self.log_calls.append((container_id, str(issue), started))
-        scripted = self._logs.get(
-            container_id,
-            TelemetryExec(
-                stdout=json.dumps(
-                    {
-                        "layout": "attempt-log/v1",
-                        "issue": 98,
-                        "started": "2026-09-27T16-33-43.385090Z",
-                        "attempt": {"outcome": "complete"},
-                        "events": [],
-                        "total_events": 0,
-                        "unreadable": 0,
-                        "truncated": False,
-                        "file_size": 0,
-                    }
-                ).encode(),
-                returncode=0,
-            ),
-        )
-        if isinstance(scripted, Exception):
-            raise scripted
-        return scripted
-
-    async def attempt_tail_log(
-        self, container_id: str, issue: int | str, started: str
-    ) -> TelemetryExec:
-        """One scripted tail read; unscripted IDs report an empty tail."""
-        self.tail_calls.append((container_id, str(issue), started))
-        scripted = self._tails.get(
-            container_id,
-            TelemetryExec(
-                stdout=json.dumps(
-                    {
-                        "layout": "attempt-log-tail/v1",
-                        "issue": 98,
-                        "started": "2026-09-27T16-33-43.385090Z",
-                        "attempt": {"outcome": "complete"},
-                        "events": [],
-                        "total_events": 0,
-                        "unreadable": 0,
-                        "truncated": False,
-                        "file_size": 0,
-                    }
-                ).encode(),
-                returncode=0,
-            ),
-        )
-        if isinstance(scripted, Exception):
-            raise scripted
-        return scripted
-
-    def set_run_files(
-        self,
-        container_id: str,
-        issue: int | str,
-        started: str,
-        files: list[str] | Exception,
-    ) -> None:
-        self._run_files[(container_id, str(issue), started)] = files
-
-    async def list_run_files(
-        self, container_id: str, issue: int | str, started: str
-    ) -> list[str]:
-        """Scripted run listing; unscripted runs hold no files."""
-        self.run_files_calls.append((container_id, str(issue), started))
-        scripted = self._run_files.get((container_id, str(issue), started), [])
-        if isinstance(scripted, Exception):
-            raise scripted
-        return list(scripted)
-
-    def set_logs_tree(
-        self, container_id: str, data: bytes | Exception
-    ) -> None:
-        self._logs_trees[container_id] = data
-
-    def set_run_tree(
-        self,
-        container_id: str,
-        issue: int | str,
-        started: str,
-        data: bytes | Exception,
-    ) -> None:
-        self._run_trees[(container_id, str(issue), started)] = data
-
-    async def copy_logs(self, container_id: str) -> bytes:
-        """One scripted logs-tree copy; unscripted trees report not found."""
-        self.logs_tree_calls.append(container_id)
-        scripted = self._logs_trees.get(
-            container_id, FileNotFoundError("attempt logs not found")
-        )
-        if isinstance(scripted, Exception):
-            raise scripted
-        assert isinstance(scripted, bytes)
-        return scripted
-
-    async def copy_run(
-        self, container_id: str, issue: int | str, started: str
-    ) -> bytes:
-        """One scripted run-directory copy; unscripted runs report not found."""
-        self.run_tree_calls.append((container_id, str(issue), started))
-        scripted = self._run_trees.get(
-            (container_id, str(issue), started),
-            FileNotFoundError(f"attempt not found: {issue}/{started}"),
-        )
-        if isinstance(scripted, Exception):
-            raise scripted
-        assert isinstance(scripted, bytes)
-        return scripted
-
-    def set_file(
-        self,
-        container_id: str,
-        issue: int | str,
-        started: str,
-        filename: str,
-        result: FileResult | Exception,
-    ) -> None:
-        self._files[(container_id, str(issue), started, filename)] = result
-
-    async def read_file(
-        self,
-        container_id: str,
-        issue: int | str,
-        started: str,
-        filename: str,
-        cap: int | None = EVIDENCE_PREVIEW_CAP,
-    ) -> FileResult:
-        """One scripted file read; unscripted files report not found."""
-        self.file_calls.append((container_id, str(issue), started, filename))
-        scripted = self._files.get(
-            (container_id, str(issue), started, filename),
-            FileNotFoundError(f"evidence file not found: {filename!r}"),
-        )
-        if isinstance(scripted, Exception):
-            raise scripted
-        assert isinstance(scripted, FileResult)
-        if cap is not None and len(scripted.content) > cap:
-            return FileResult(
-                content=scripted.content[:cap],
-                total_size=scripted.total_size,
-                truncated=True,
-            )
         return scripted

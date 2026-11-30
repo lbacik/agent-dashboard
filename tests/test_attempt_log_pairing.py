@@ -6,43 +6,22 @@ attempt.
 
 from __future__ import annotations
 
-import json
-
-from fake_gateway import FakeGateway
-from fastapi.testclient import TestClient
-from test_attempt_log import STARTED_DASH, _ev
-
-from agent_dashboard.app import create_app
 from agent_dashboard.attempt_log import (
     pair_tool_calls,
     paired_files,
-    read_attempt_log,
+    read_log_event,
 )
-from agent_dashboard.config import load_settings
-from agent_dashboard.fleet import FleetState
-from agent_dashboard.gateway import ManagedInstance
-
-FULL_ATTEMPT = {
-    "outcome": "complete",
-    "started_at": "2026-09-27T16:33:43.385090Z",
-    "issue_title": "Add a widget",
-}
 
 
-def _payload(events, **overrides):
-    base = {
-        "layout": "attempt-log/v1",
-        "issue": 98,
-        "started": STARTED_DASH,
-        "attempt": dict(FULL_ATTEMPT),
-        "events": events,
-        "total_events": len(events),
-        "unreadable": 0,
-        "truncated": False,
-        "file_size": 0,
+def _ev(name, detail="", level="INFO", timestamp="2026-09-27T16:34:00Z"):
+    return {
+        "timestamp": timestamp,
+        "level": level,
+        "event": name,
+        "issue_number": 98,
+        "phase": "model_execution",
+        "detail": detail,
     }
-    base.update(overrides)
-    return base
 
 
 def _fixture_events():
@@ -61,14 +40,8 @@ def _fixture_events():
 
 
 def _parsed(events):
-    result = read_attempt_log(
-        json.dumps(_payload(events)).encode(),
-        0,
-        issue=98,
-        started=STARTED_DASH,
-    )
-    assert result.ok
-    return result.events
+    """The legacy-shaped events as shared rows (pure pairing input)."""
+    return tuple(read_log_event(ev, seq) for seq, ev in enumerate(events, 1))
 
 
 # --- pure pairing ------------------------------------------------------------
@@ -143,95 +116,7 @@ def test_pairing_never_raises_on_garbage():
     assert paired_files((), {}) == {}
 
 
-# --- page --------------------------------------------------------------------
-
-
-def _pair_client(events):
-    import asyncio
-
-    state = FleetState()
-    asyncio.run(
-        state.apply_cycle(
-            [ManagedInstance("work", "id-work", "running")], {}, now=1000.0
-        )
-    )
-    gateway = FakeGateway()
-    gateway.set_log("id-work", _payload(events))
-    app = create_app(
-        state=state,
-        settings=load_settings([]),
-        gateway=gateway,
-        start_poller=False,
-    )
-    return TestClient(app, base_url="http://localhost")
-
-
-def test_page_shows_open_result_and_open_call_with_order_note():
-    client = _pair_client(_fixture_events())
-    body = client.get(f"/instances/work/attempts/98/{STARTED_DASH}").text
-    assert "open result" in body
-    assert "open call" in body
-    assert "paired by order" in body
-    # The FIFO pair target is the link target, not just nearby text.
-    assert "0005_tool_result.json" in body
-    assert (
-        'href="/instances/work/attempts/98/'
-        f'{STARTED_DASH}/files/0005_tool_result.json"' in body
-    )
-    assert (
-        'href="/instances/work/attempts/98/'
-        f'{STARTED_DASH}/files/0001_tool_call.json"' in body
-    )
-
-
-def test_unpaired_rows_render_without_a_pair_link_or_pair_slot():
-    client = _pair_client(_fixture_events())
-    body = client.get(f"/instances/work/attempts/98/{STARTED_DASH}").text
-    # Every evidence row keeps its own slot; only paired rows get a pair slot.
-    assert 'id="evidence-slot-4"' in body
-    assert 'id="evidence-pair-slot-4"' not in body
-    assert 'id="evidence-slot-8"' in body
-    assert 'id="evidence-pair-slot-8"' not in body
-    assert 'id="evidence-pair-slot-1"' in body
-    assert 'id="evidence-slot-1"' in body
-    # No pair link points at the orphan result or the missing result.
-    assert "0008_tool_result.json" in body  # its own open link stays
-    assert body.count('id="evidence-pair-slot-') == 6
-
-
-def test_pair_link_survives_a_filter_that_hides_the_counterpart():
-    client = _pair_client(_fixture_events())
-    body = client.get(
-        f"/instances/work/attempts/98/{STARTED_DASH}?event=tool_call"
-    ).text
-    # Results are filtered out, but each paired call still links at its result.
-    assert "<td>tool_result</td>" not in body
-    assert "open result" in body
-    assert "0005_tool_result.json" in body
-    assert "paired by order" in body
-
-
-def test_pair_link_survives_paging():
-    events = [
-        _ev("tool_call", "Bash [main] -> 0001_tool_call.json"),
-    ] + [
-        _ev("profile_loaded", f"profile={i}", level="DEBUG") for i in range(199)
-    ] + [
-        _ev("tool_result", "Bash [main] -> 0201_tool_result.json"),
-    ]
-    assert len(events) == 201
-    client = _pair_client(events)
-    first = client.get(f"/instances/work/attempts/98/{STARTED_DASH}?page=1").text
-    assert "page 1/2, 201 events" in first
-    # The result row sits on page 2, but the call on page 1 still links
-    # at its file.
-    assert "<td>tool_result</td>" not in first
-    assert "open result" in first
-    assert (
-        'href="/instances/work/attempts/98/'
-        f'{STARTED_DASH}/files/0201_tool_result.json"' in first
-    )
-    assert "paired by order" in first
-    second = client.get(f"/instances/work/attempts/98/{STARTED_DASH}?page=2").text
-    assert "0201_tool_result.json" in second
-    assert "open call" in second
+# The legacy Attempt-log page (``/instances/work/attempts/98/...``) was
+# retired with the legacy path (ADR 0018): pairing is covered above as pure
+# input to the contract Activity/Attempt views, and the contract Attempt
+# pages are pinned by the contract suites.

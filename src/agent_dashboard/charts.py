@@ -22,6 +22,16 @@ OUTCOME_SHAPES = {
     "other": "cross",
 }
 
+#: Legend glyph per timeline shape: the non-colour cue in text form.
+SHAPE_GLYPHS = {
+    "circle": "●",
+    "square": "■",
+    "triangle": "▲",
+    "diamond": "◆",
+    "ring": "○",
+    "cross": "✕",
+}
+
 
 @dataclass(frozen=True)
 class LegendEntry:

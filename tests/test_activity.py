@@ -290,18 +290,16 @@ def test_step_label_drops_the_native_prefix():
 
 
 def test_activity_shows_the_agent_step_outside_the_model():
-    snapshot = load_snapshot("snapshot-attempt-in-progress.json")
-    events = [
-        _ev("model_execution_started", ""),
-        _ev("tool_call", "Bash [main] -> 0001_tool_call.json"),
-        _ev("tool_result", "Bash [main] -> 0002_tool_result.json"),
-        _ev("model_response", "-> 0003_model_response.txt (chars=3)"),
-        _ev("model_execution_finished", "status=succeeded"),
-        _ev("final_check_started", "check=uv run pytest"),
+    lines = [
+        _cline("model_execution_started", ""),
+        _cline("native.tool_call", "Bash [main] -> 0001_tool_call.json"),
+        _cline("native.tool_result", "Bash [main] -> 0002_tool_result.json"),
+        _cline("native.model_response", "-> 0003_model_response.txt (chars=3)"),
+        _cline("model_execution_finished", "status=succeeded"),
+        _cline("final_check_started", "check=uv run pytest"),
     ]
     client, _, _ = make_activity_client(
-        snapshot,
-        _payload(events),
+        lines,
         {
             "0001_tool_call.json": BASH_CALL,
             "0002_tool_result.json": BASH_RESULT,
