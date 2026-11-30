@@ -26,8 +26,10 @@ through its Attempt Archive instead:
   agent's step, never as an error.
 
 Every member is verified (size and ``sha256``) against the export's own
-manifest before it is used; nothing about the unsealed archive is kept
-between reads (ADR 0014's Sealed-only cache stays intact).
+manifest before it is used. The live widget keeps only the last verified
+rendered Activity between reads (issue #231; the Sealed-only rule for raw
+archives in ADR 0014 stays intact): a torn read is discarded and never
+replaces the last good result, and is not retried within the cycle.
 """
 
 from __future__ import annotations
@@ -532,19 +534,15 @@ def parse_export_members(
 async def fetch_members(
     fetch: Any, paths: Sequence[str], *, attempt_id: str = "?"
 ) -> MembersResult:
-    """Run ``fetch`` (one export exec) and verify; one retry on a bad read.
+    """Run ``fetch`` (one export exec) and verify; no retry in the live widget.
 
     The archive of a running attempt moves (``events.jsonl`` grows), so a
-    read whose member disagrees with its manifest is fetched once more
-    before it reads as an error. Gateway failures propagate to the caller.
+    read whose member disagrees with its manifest reads as an error and the
+    widget keeps the last good result until the next cycle catches up
+    (issue #231). A torn read is discarded, never retried here and never
+    cached. Gateway failures propagate to the caller.
     """
     first = await fetch()
-    result = parse_export_members(
-        first.stdout, first.returncode, paths, attempt_id=attempt_id
-    )
-    if result.ok:
-        return result
-    second = await fetch()
     return parse_export_members(
-        second.stdout, second.returncode, paths, attempt_id=attempt_id
+        first.stdout, first.returncode, paths, attempt_id=attempt_id
     )
