@@ -176,6 +176,26 @@ window.addEventListener("popstate", function () {
   }
 })();
 
+/* Drawer Activity widget: no export work while nobody watches (issue
+   #231). The `hx-trigger` filter above already skips the SSE refresh while
+   the tab is hidden or the section is collapsed; this guard covers the
+   remaining paths (the initial `load` trigger, a manual `htmx.trigger`,
+   history navigation) by cancelling any `/activity` request issued while
+   the tab is hidden or its <details> is closed. */
+(function () {
+  document.addEventListener("htmx:configRequest", function (e) {
+    var path = (e.detail && e.detail.path) || "";
+    if (path.indexOf("/activity") === -1) { return; }
+    if (document.visibilityState && document.visibilityState !== "visible") {
+      e.preventDefault();
+      return;
+    }
+    var elt = e.detail && e.detail.elt;
+    var host = elt && elt.closest ? elt.closest("details") : null;
+    if (host && !host.open) { e.preventDefault(); }
+  });
+})();
+
 function copyNextAction() {
   var node = document.getElementById("recovery-next-action");
   if (!node) { return; }

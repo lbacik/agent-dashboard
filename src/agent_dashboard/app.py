@@ -931,7 +931,9 @@ def create_app(
             cache_key = (name, row.container_id, attempt_id)
             activity_interval = float(getattr(cfg, "activity_interval", 15.0) or 15.0)
 
-            async def render_verified(verified_activity, verified_files, verified_error, verified_unknown):
+            async def render_verified(
+                verified_activity, verified_files, verified_error, verified_unknown
+            ):
                 async def _read_cached(file: str) -> tuple[bytes, bool]:
                     if file not in verified_files:
                         raise FileNotFoundError(

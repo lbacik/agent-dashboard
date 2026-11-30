@@ -65,10 +65,15 @@ runs.
 Exported attempt archives are cached only when sealed. An unsealed attempt
 is still moving — its manifest `sha256` may disagree with the tar on the
 next read — so every export is verified (size and `sha256` against its
-manifest) before it is trusted, and a torn read is refetched within its
-bound and otherwise discarded. Nothing about an unsealed archive is kept
-between reads; a sealed archive never changes, so it is the only thing the
-cache holds.
+manifest) before it is trusted, and a torn read is discarded, never
+retried within the live widget. Nothing about an unsealed archive is kept
+between reads, except the live Activity widget's last *verified* rendered
+view (issue #231): derived event rows and preview members only, never raw
+tar bytes, keyed by `(container/instance, attempt_id)` with its change
+signal and invalidated when the container or the Attempt is replaced. A
+torn read never replaces that retained view; elapsed-time text re-renders
+from a fresh clock without an export. A sealed archive never changes, so it
+is the only thing the raw-bytes cache holds.
 
 ## The automatic same-ID retry
 

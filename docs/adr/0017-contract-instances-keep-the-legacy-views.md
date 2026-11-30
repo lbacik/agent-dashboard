@@ -37,13 +37,22 @@ Status Snapshot, and no test compared them with the legacy views.
   events onto the legacy event rows, and derives Now / Last call with the
   legacy `find_activity`. Then it reads the at most four Evidence files
   those panes need in one `attempts export <id> --path ... --path ...`
-  exec (`argv_contract_attempts_export_members`, pinned). That makes two
-  execs per refresh. Every member is verified against the export's own
-  manifest (size and `sha256`), with one retry for a torn read. Nothing is
-  cached, so ADR 0014's Sealed-only cache is unchanged. When the archive
-  cannot be read, the widget falls back to the snapshot-only view (native
-  phase, last activity, attempt events) and says why. The panes' links
-  open the contract Attempt page, whose manifest previews every file.
+  exec (`argv_contract_attempts_export_members`, pinned). Every member is
+  verified against the export's own manifest (size and `sha256`); a torn
+  read is discarded, never retried within the live widget, and the last
+  good view stays until the next cycle catches up. The last verified
+  rendered view is retained between reads (issue #231; the ADR 0014
+  exception): the cheap Status Snapshot change signal for the attempt
+  (`attempt_id`, `last_activity_at`, `native_phase`, `turns` /
+  `tool_calls`, never proof of inactivity when missing or stale) skips
+  the export while the attempt is idle, and a configurable Activity
+  minimum interval (default 15 s, separate from `poll_interval`) bounds
+  active refreshes, shared by all tabs and viewers through a per-key
+  refresh lock while the gateway serializes exports per container. When
+  the archive cannot be read, the widget falls back to the snapshot-only
+  view (native phase, last activity, attempt events) and says why. The
+  panes' links open the contract Attempt page, whose manifest previews
+  every file.
 - **Parity is tested.** `tests/test_contract_parity.py` renders a legacy
   and a contract instance side by side and compares the cockpit's
   (column, module) layout, the Current attempt rows, the rail bar, the
@@ -59,8 +68,11 @@ Status Snapshot, and no test compared them with the legacy views.
   and it contradicts ADR 0014's routing. Rejected.
 - **Cache Evidence previews of the running attempt** (the legacy widget
   caches its files). That would save one exec per refresh but keep unsealed
-  archive content between reads, which ADR 0014 rules out. Rejected in
-  favour of one multi-member export.
+  archive content between reads, which ADR 0014 ruled out. Superseded by
+  issue #231: the dashboard now retains only the last verified rendered
+  Activity view between reads (derived rows and previews, never raw tar
+  bytes) under the ADR 0014 exception, in favour of one multi-member
+  export per Activity interval.
 
 ## Consequences
 
@@ -68,9 +80,11 @@ Status Snapshot, and no test compared them with the legacy views.
   simple-coding-agent's. Another backend gets the same layout with
   `unknown` rows and a model-working Activity until it reports equivalent
   figures or events, never an error.
-- An open contract drawer runs two `attempts export` execs per poll cycle
-  while an attempt is in progress (the legacy widget runs one exec plus
-  cached file reads).
+- An open contract drawer re-exports at most once per Activity interval
+  (default 15 s) while an attempt is active, and nothing at all while it
+  is idle, no matter how many tabs watch (issue #231; the legacy widget
+  runs one exec plus cached file reads). The Activity refresh also pauses
+  while the tab is hidden or its section is collapsed.
 
 Amends ADR 0014 (the contract path's views). Prompted by the v0.5.1
 regression report against v0.4.1.

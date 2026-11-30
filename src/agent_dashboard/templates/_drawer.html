@@ -166,7 +166,7 @@
     <details class="activity vc-module" open data-activity-group="activity">
       <summary class="vc-module-bar"><span class="activity-label">03 // Activity</span> <span id="{{ activity_id }}-sum" class="activity-sum"></span></summary>
       <div class="activity-body" data-scroll-key="activity-body"
-           hx-get="/instances/{{ row.name | urlencode }}/activity" hx-trigger="load, sse:fleet" hx-target="this" hx-swap="innerHTML">
+           hx-get="/instances/{{ row.name | urlencode }}/activity" hx-trigger="load, sse:fleet[document.visibilityState === 'visible' && (!this.closest('details') || this.closest('details').open)]" hx-target="this" hx-swap="innerHTML">
         <p class="hint">Loading activity…</p>
       </div>
     </details>
@@ -413,7 +413,7 @@
     <details class="activity vc-module" open data-activity-group="activity">
       <summary class="vc-module-bar"><span class="activity-label">03 // Activity</span> <span id="{{ activity_id }}-sum" class="activity-sum"></span></summary>
       <div class="activity-body" data-scroll-key="activity-body"
-           hx-get="/instances/{{ row.name | urlencode }}/activity" hx-trigger="load, sse:fleet" hx-target="this" hx-swap="innerHTML">
+           hx-get="/instances/{{ row.name | urlencode }}/activity" hx-trigger="load, sse:fleet[document.visibilityState === 'visible' && (!this.closest('details') || this.closest('details').open)]" hx-target="this" hx-swap="innerHTML">
         <p class="hint">Loading activity…</p>
       </div>
     </details>
