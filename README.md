@@ -46,7 +46,7 @@ and retries the next cycle.
 Each Managed instance's drawer links to its **Attempt history**
 (`/instances/{name}/history`), the list of its Implementation attempts,
 newest first, read through the contract `attempts list` (see [ADR
-0018](docs/adr/0018-retire-the-legacy-data-path.md)). Every row links to that
+0019](docs/adr/0019-retire-the-legacy-data-path.md)). Every row links to that
 attempt's page (below). Stopped instances stay readable without being
 started: the dashboard re-inspects the stopped container and reads its
 archive through the throwaway Offline Read helper, like the status poll. A

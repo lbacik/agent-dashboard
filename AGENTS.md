@@ -28,10 +28,10 @@ Start with `README.md`.
 - Templates consume framework-free view models only.
 - Test fixtures are synthetic and never copied into the repo: they load
   from the pinned agent-operator-contract package data at test time
-  (ADR 0014, ADR 0018).
+  (ADR 0014, ADR 0019).
 - Web tests assert HTML fragments through `TestClient`; there are no
   browser end-to-end tests.
-- There is one data path (the contract path, ADR 0018): the contract
+- There is one data path (the contract path, ADR 0019): the contract
   label is the only way in, and role-label-only containers render as a
   single unsupported row with no polling and no actions. The views (rail,
   matrix, cockpit modules, Activity panes) keep the operator-visible

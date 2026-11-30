@@ -110,7 +110,7 @@ rail item with its budget bar, the fleet matrix row with its Budget, Main
 context, Turns and Cache hit rate cells, the cockpit's six numbered
 modules in their columns (04 with the same Main context block and Spend
 by origin table), and the Activity widget's Now / Last call panes
-(ADR 0017, rendering now from the contract path only per ADR 0018).
+(ADR 0017, rendering now from the contract path only per ADR 0019).
 Figures the snapshot does not report render as `unknown` /
 `not applicable` with the same fallback lines. Direct contract-view tests
 pin the views; adding, removing or renaming a view element means updating
@@ -124,8 +124,7 @@ only as history in the drawer's Last halt section.
 
 ## Contract Attempt timeline
 
-The contract Attempt page renders one merged timeline, like the legacy
-Attempt page: Contract Events plus tool-call / model-output artifact actions
+The contract Attempt page renders one merged timeline: Contract Events plus tool-call / model-output artifact actions
 ordered by time (events before actions at a tie, undated rows last in source
 order), server-paged at 200 rows with the shared level, event and text
 filters. Each action row shows the tool, conversation and origin tags when

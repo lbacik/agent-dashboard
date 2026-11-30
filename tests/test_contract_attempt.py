@@ -887,11 +887,18 @@ def test_invalid_attempt_id_answers_404_without_gateway_calls():
     assert gateway.contract_show_calls == []
 
 
-def test_attempt_page_on_legacy_instance_answers_404():
-    from agent_dashboard.gateway import LEGACY_PATH
+def test_attempt_page_on_unsupported_instance_answers_404():
+    from agent_dashboard.gateway import UNSUPPORTED_NO_CONTRACT_LABEL
 
     fleet_state = FleetState()
-    rows = [ManagedInstance("old-1", "abc123", "running", path=LEGACY_PATH)]
+    rows = [
+        ManagedInstance(
+            "old-1",
+            "def456",
+            "running",
+            note=UNSUPPORTED_NO_CONTRACT_LABEL,
+        )
+    ]
     gateway = FakeGateway(rows)
     asyncio.run(run_cycle(fleet_state, gateway, now=1000.0))
     app = create_app(
@@ -901,20 +908,31 @@ def test_attempt_page_on_legacy_instance_answers_404():
         start_poller=False,
     )
     client = TestClient(app, base_url="http://localhost")
+    # The role-label-only row is never polled: the direct URL 404s with no
+    # gateway calls.
+    assert gateway.contract_calls == []
     response = client.get("/instances/old-1/attempt/%2341%2F1")
     assert response.status_code == 404
-    assert "legacy instances" in response.text
+    assert "not a readable contract instance" in response.text
+    assert gateway.contract_calls == []
     assert gateway.contract_show_calls == []
+    assert gateway.contract_export_calls == []
 
 
-def test_legacy_attempt_route_on_contract_instance_answers_404():
-    client, _ = make_attempt_client()
-    response = client.get("/instances/web-1/attempts/42/2026-11-06T08-50-00Z")
-    assert response.status_code == 404
-    assert "contract instances" in response.text
-    response = client.get("/instances/web-1/attempts/42/2026-11-06T08-50-00Z/progress")
-    assert response.status_code == 404
-    assert "contract instances" in response.text
+def test_direct_legacy_style_attempt_urls_answer_404_without_gateway_calls():
+    show, export = _scripted_page()
+    client, gateway = make_attempt_client(show=show, export=export)
+    # Legacy attempt/history paths were never separate routes: direct URLs
+    # 404 without any gateway call, while the contract route serves.
+    for raw in (
+        "/instances/web-1/attempts/42/2026-11-06T08-50-00Z",
+        "/instances/web-1/attempts/42/2026-11-06T08-50-00Z/progress",
+    ):
+        response = client.get(raw)
+        assert response.status_code == 404
+    assert gateway.contract_show_calls == []
+    assert gateway.contract_export_calls == []
+    assert client.get("/instances/web-1/attempt/%2341%2F1").status_code == 200
 
 
 def test_attempt_page_unknown_instance_answers_404():

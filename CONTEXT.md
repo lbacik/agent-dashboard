@@ -12,7 +12,7 @@ _Avoid_: Poll result, health check, ping
 How the dashboard polls a managed instance carrying the `io.github.lbacik.agent-operator.contract` label: `docker exec --user <exec-user> <container-id> /usr/local/bin/agentctl --contract 1 status` on the normal poll cycle, addressed in URLs by its `instance` label. Contract terms (Reach, Status Snapshot, instance state) are owned by the producer and defined in the [agent-operator-contract glossary](https://github.com/lbacik/agent-operator-contract/blob/main/CONTEXT.md); the dashboard only renders them.
 _Avoid_: v2 path, new telemetry
 
-**Legacy path** (retired, ADR 0018):
+**Legacy path** (retired, ADR 0019):
 How the dashboard used to poll a managed instance carrying only the legacy role label: the telemetry v1 exec, removed with the legacy readers. A container carrying only the role label is now an unsupported row and is never polled; a container carrying both labels takes the contract path.
 _Avoid_: Old path, v1 path
 

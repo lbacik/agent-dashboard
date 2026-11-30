@@ -712,11 +712,21 @@ def test_refused_submit_carries_protocol_and_backend():
 
 
 def test_contract_rows_keep_polling_while_control_in_flight():
+    from agent_dashboard.gateway import (
+        UNSUPPORTED_NO_CONTRACT_LABEL,
+        ControlBusyError,
+    )
+
     now = time.time()
     state = FleetState()
     gateway = FakeGateway(
         [
-            ManagedInstance("legacy-0", "bbb111", "running"),
+            ManagedInstance(
+                "old-0",
+                "bbb111",
+                "running",
+                note=UNSUPPORTED_NO_CONTRACT_LABEL,
+            ),
             ManagedInstance(
                 "web-0",
                 CID,
@@ -728,18 +738,28 @@ def test_contract_rows_keep_polling_while_control_in_flight():
             ),
         ]
     )
-    from test_web import fresh_snapshot, load_snapshot
-
-    gateway.set_snapshot(
-        "bbb111",
-        fresh_snapshot(
-            copy.deepcopy(load_snapshot("snapshot-attempt-in-progress.json")), now
-        ),
-    )
     gateway.set_contract_snapshot(CID, _snapshot())
-    gateway.hold_control("bbb111")
+    gateway.set_contract_mutation(CID, _ok_envelope(RID), returncode=0)
+    gateway.hold_control(CID)
     asyncio.run(run_cycle(state, gateway, max_concurrent_execs=4, now=now))
-    # The legacy row's telemetry is skipped while its control exec is held;
-    # the contract row's status poll still runs.
-    assert "bbb111" not in gateway.telemetry_calls
-    assert (CID, "agent") in gateway.contract_calls
+    # The role-label-only row is never polled; the contract row's status
+    # poll still runs while its control slot is held (status never takes
+    # the control slot).
+    assert gateway.contract_calls == [(CID, "agent")]
+    # The held slot refuses the scripted mutation without running it.
+    with pytest.raises(ControlBusyError):
+        asyncio.run(
+            gateway.contract_mutation(
+                CID, "stop", request_id=RID, expect_repo=REPO
+            )
+        )
+    assert gateway.contract_mutation_calls == []
+    # Released, the scripted mutation runs once with the pinned argv.
+    gateway.release_control(CID)
+    exec_result = asyncio.run(
+        gateway.contract_mutation(CID, "stop", request_id=RID, expect_repo=REPO)
+    )
+    assert exec_result.returncode == 0
+    assert gateway.contract_argvs == [
+        argv_contract_exec(CID, argv_contract_mutation("stop", RID, REPO))
+    ]
