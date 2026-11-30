@@ -817,345 +817,54 @@ def create_app(
         current = contract.current if contract is not None else None
         if current is None:
             return contract_page(None, error="No attempt in progress.")
-            age_text: str | None = None
-            seen = parse_ts(current.last_activity_at)
-            if seen is not None:
-                age = max(0.0, datetime.now(UTC).timestamp() - seen.timestamp())
-                age_text = f"{format_age(age)} ago"
-            assert row is not None
-            attempt_id = current.attempt_id
+        age_text: str | None = None
+        seen = parse_ts(current.last_activity_at)
+        if seen is not None:
+            age = max(0.0, datetime.now(UTC).timestamp() - seen.timestamp())
+            age_text = f"{format_age(age)} ago"
+        assert row is not None
+        attempt_id = current.attempt_id
 
-            def export(paths):
-                async def _once():
-                    return await gw.contract_attempt_export_members(
-                        row.container_id, row.exec_user, attempt_id, paths
-                    )
-
-                return fetch_members(_once, paths, attempt_id=attempt_id)
-
-            # Live Activity cache (issue #231): re-export only when the
-            # snapshot change signal for this attempt changed and the
-            # Activity interval elapsed; otherwise serve the last verified
-            # view with freshly rendered ages (no export). One refresh
-            # lock per key makes concurrent viewers share one refresh;
-            # the gateway serializes exports per container.
-            signal, complete = activity_signal(current)
-            cache_key = (name, row.container_id, attempt_id)
-            activity_interval = float(getattr(cfg, "activity_interval", 15.0) or 15.0)
-
-            async def render_verified(
-                verified_activity, verified_files, verified_error, verified_unknown
-            ):
-                async def _read_cached(file: str) -> tuple[bytes, bool]:
-                    if file not in verified_files:
-                        raise FileNotFoundError(
-                            verified_error or f"{file} is not in the Attempt archive"
-                        )
-                    data = verified_files[file]
-                    return data[:ACTIVITY_EVIDENCE_CAP], len(data) > ACTIVITY_EVIDENCE_CAP
-
-                rendered = await preview_view(
-                    verified_activity, _read_cached, datetime.now(UTC)
-                )
-                kwargs = dict(rendered)
-                if verified_unknown:
-                    kwargs.setdefault("time_unknown", verified_unknown)
-                return page(
-                    activity=verified_activity,
-                    log_url=contract_attempt_url(name, attempt_id),
-                    log_file_query=False,
-                    error=None,
-                    **kwargs,
+        def export(paths):
+            async def _once():
+                return await gw.contract_attempt_export_members(
+                    row.container_id, row.exec_user, attempt_id, paths
                 )
 
-            def serve_cached():
-                try:
-                    return contract_activity_store.get(cache_key)
-                except Exception:
-                    return None
+            return fetch_members(_once, paths, attempt_id=attempt_id)
 
-            async def cached_response():
-                """The retained view with freshly rendered ages, or None.
-
-                Serves the last verified view without an export when the
-                attempt is idle (unchanged complete change signal) or when
-                the Activity interval has not elapsed yet. Elapsed times
-                re-render from the fresh clock, so ages stay live.
-                """
-                hit = serve_cached()
-                if hit is None or hit.activity is None:
-                    return None
-                if hit.signal == signal and hit.complete and complete:
-                    return await render_verified(
-                        hit.activity, hit.files, hit.file_error, hit.time_unknown
-                    )
-                try:
-                    fresh_enough = (
-                        time.monotonic() - float(hit.built_at)
-                    ) < activity_interval
-                except Exception:
-                    fresh_enough = False
-                if fresh_enough:
-                    return await render_verified(
-                        hit.activity, hit.files, hit.file_error, hit.time_unknown
-                    )
-                return None
-
-            response = await cached_response()
-            if response is not None:
-                return response
-            # One refresh lock per key: concurrent viewers share one
-            # refresh while the gateway serializes exports per container.
-            async with contract_activity_store.lock_for(cache_key):
-                response = await cached_response()
-                if response is not None:
-                    return response
-                stale = serve_cached()
-                if stale is not None and stale.activity is None:
-                    stale = None
-
-                async def stale_response():
-                    """The last good view, or None when there is none yet."""
-                    if stale is None:
-                        return None
-                    return await render_verified(
-                        stale.activity,
-                        stale.files,
-                        stale.file_error,
-                        stale.time_unknown,
-                    )
-
-                # Since contract 1.2 the Attempt Archive manifest itself names
-                # the actions (``at``/``call_id``/``tool``/``origin``/
-                # ``conversation``), so Now / Last call come from a fresh complete
-                # ``attempts show`` manifest plus one multi-member export of the
-                # selected previews (two execs). The remembered mode keeps 1.0/1.1
-                # attempts on today's events path without an extra show exec; it
-                # is remembered only when the reply's contract predates 1.2, so a
-                # 1.2 attempt with no action entries yet is checked again on the
-                # next refresh instead of staying on the heuristic path.
-                manifest_actions: tuple | None = None
-                if row.state == "running" and known_action_mode(name, attempt_id) is not False:
-                    try:
-                        show_exec = await gw.contract_attempt_show(
-                            row.container_id, row.exec_user, attempt_id
-                        )
-                    except (GatewayError, ValueError):
-                        show_exec = None
-                    if show_exec is not None:
-                        show = parse_contract_attempts_show(
-                            show_exec.stdout,
-                            show_exec.returncode,
-                            attempt_id=attempt_id,
-                        )
-                        if show.ok and show.summary is not None:
-                            if manifest_has_action_fields(show.manifest):
-                                manifest_actions = build_id_actions(show.manifest)
-                                remember_action_mode(name, attempt_id, True)
-                            elif contract_predates_action_fields(show.contract):
-                                remember_action_mode(name, attempt_id, False)
-                if manifest_actions is not None:
-                    actions, _referenced = manifest_actions
-                    activity = find_manifest_activity(actions)
-                    wanted: list[str] = []
-                    for ev in (
-                        activity.current[-1] if activity.state == "tool" else None,
-                        activity.last_call,
-                        activity.last_result,
-                        activity.last_message,
-                    ):
-                        if ev is not None and ev.evidence is not None:
-                            if ev.evidence.file not in wanted:
-                                wanted.append(ev.evidence.file)
-                    files: dict[str, bytes] = {}
-                    file_error: str | None = None
-                    verified = True
-                    if wanted:
-                        try:
-                            fetched = await export(wanted)
-                        except (GatewayError, ValueError) as exc:
-                            file_error = str(exc)
-                            fetched = None
-                        if fetched is not None and fetched.ok and fetched.members is not None:
-                            files = fetched.members
-                        else:
-                            if fetched is not None:
-                                file_error = fetched.error
-                            else:
-                                file_error = file_error or "Could not read the Attempt archive."
-                            verified = False
-                    if verified:
-                        contract_activity_store.set(
-                            cache_key,
-                            signal,
-                            complete,
-                            activity,
-                            files,
-                            file_error,
-                            activity.time_unknown,
-                        )
-                        return await render_verified(
-                            activity, files, file_error, activity.time_unknown
-                        )
-                    # A torn read is discarded: the last good view stays
-                    # until the next cycle catches up.
-                    staled = await stale_response()
-                    if staled is not None:
-                        return staled
-
-                    async def read_member(file: str) -> tuple[bytes, bool]:
-                        if file not in files:
-                            raise FileNotFoundError(
-                                file_error or f"{file} is not in the Attempt archive"
-                            )
-                        data = files[file]
-                        return data[:ACTIVITY_EVIDENCE_CAP], len(data) > ACTIVITY_EVIDENCE_CAP
-
-                    view = await preview_view(activity, read_member, datetime.now(UTC))
-                    return page(
-                        activity=activity,
-                        log_url=contract_attempt_url(name, attempt_id),
-                        log_file_query=False,
-                        error=None,
-                        time_unknown=activity.time_unknown,
-                        **view,
-                    )
-                # The same Now / Last call panes as a legacy instance (ADR 0017),
-                # read from the Attempt Archive: its events, then the (at most
-                # four) Evidence files they name, in one more exec. When the
-                # archive cannot be read, the snapshot-only widget stays.
-                try:
-                    events = await export([EVENTS_PATH])
-                except (GatewayError, ValueError) as exc:
-                    events = None
-                    archive_error = f"Could not read the Attempt archive: {exc}"
-                else:
-                    archive_error = events.error
-                if events is None or not events.ok or events.members is None:
-                    staled = await stale_response()
-                    if staled is not None:
-                        return staled
-                    return contract_page(
-                        contract,
-                        error=None,
-                        last_activity_age=age_text,
-                        archive_error=archive_error,
-                    )
-                rows = read_archive_events(events.members[EVENTS_PATH])
-                files = {}
-                file_error = None
-                from_transcript = False
-                transcript_failed = False
-                if not has_evidence(rows):
-                    # No tool calls in the events (coding-agent): read them from
-                    # the transcript, Evidence included, in one more exec. A torn
-                    # transcript is discarded like any torn read: the last good
-                    # view stays and the next cycle catches up.
-                    try:
-                        transcript = await export([TRANSCRIPT_PATH])
-                    except (GatewayError, ValueError):
-                        transcript = None
-                    if (
-                        transcript is not None
-                        and transcript.ok
-                        and transcript.members is not None
-                    ):
-                        read = read_transcript(transcript.members[TRANSCRIPT_PATH])
-                        if read.events:
-                            rows, files = read.events, dict(read.files or {})
-                            from_transcript = True
-                    else:
-                        transcript_failed = True
-                activity = find_activity(rows)
-                wanted = []
-                for ev in (
-                    activity.current[-1] if activity.state == "tool" else None,
-                    activity.last_call,
-                    activity.last_result,
-                    activity.last_message,
-                ):
-                    if ev is not None and ev.evidence is not None:
-                        if ev.evidence.file not in wanted:
-                            wanted.append(ev.evidence.file)
-                evidence_failed = False
-                if wanted and not from_transcript:
-                    try:
-                        fetched = await export(wanted)
-                    except (GatewayError, ValueError) as exc:
-                        file_error = str(exc)
-                        evidence_failed = True
-                    else:
-                        if fetched.ok and fetched.members is not None:
-                            files = fetched.members
-                        else:
-                            file_error = fetched.error
-                            evidence_failed = True
-                if transcript_failed or evidence_failed:
-                    staled = await stale_response()
-                    if staled is not None:
-                        return staled
-                else:
-                    contract_activity_store.set(
-                        cache_key, signal, complete, activity, files, file_error, False
-                    )
-                    return await render_verified(activity, files, file_error, False)
-
-                async def read_member(file: str) -> tuple[bytes, bool]:
-                    if file not in files:
-                        raise FileNotFoundError(
-                            file_error or f"{file} is not in the Attempt archive"
-                        )
-                    data = files[file]
-                    return data[:ACTIVITY_EVIDENCE_CAP], len(data) > ACTIVITY_EVIDENCE_CAP
-
-                view = await preview_view(activity, read_member, datetime.now(UTC))
-                return page(
-                    activity=activity,
-                    log_url=contract_attempt_url(name, attempt_id),
-                    log_file_query=False,
-                    error=None,
-                    **view,
-                )
-            # The same Now / Last call panes as a legacy instance (ADR 0017),
-            # read from the Attempt Archive: its events, then the (at most
-            # four) Evidence files they name, in one more exec. When the
-            # archive cannot be read, the snapshot-only widget stays.
+        # Since contract 1.2 the Attempt Archive manifest itself names
+        # the actions (``at``/``call_id``/``tool``/``origin``/
+        # ``conversation``), so Now / Last call come from a fresh complete
+        # ``attempts show`` manifest plus one multi-member export of the
+        # selected previews (two execs). The remembered mode keeps 1.0/1.1
+        # attempts on today's events path without an extra show exec; it
+        # is remembered only when the reply's contract predates 1.2, so a
+        # 1.2 attempt with no action entries yet is checked again on the
+        # next refresh instead of staying on the heuristic path.
+        manifest_actions: tuple | None = None
+        if row.state == "running" and known_action_mode(name, attempt_id) is not False:
             try:
-                events = await export([EVENTS_PATH])
-            except (GatewayError, ValueError) as exc:
-                events = None
-                archive_error = f"Could not read the Attempt archive: {exc}"
-            else:
-                archive_error = events.error
-            if events is None or not events.ok or events.members is None:
-                return contract_page(
-                    contract,
-                    error=None,
-                    last_activity_age=age_text,
-                    archive_error=archive_error,
+                show_exec = await gw.contract_attempt_show(
+                    row.container_id, row.exec_user, attempt_id
                 )
-            rows = read_archive_events(events.members[EVENTS_PATH])
-            files: dict[str, bytes] = {}
-            file_error: str | None = None
-            from_transcript = False
-            if not has_evidence(rows):
-                # No tool calls in the events (coding-agent): read them from
-                # the transcript, Evidence included, in one more exec. When
-                # it cannot be read, the events alone show the latest step.
-                try:
-                    transcript = await export([TRANSCRIPT_PATH])
-                except (GatewayError, ValueError):
-                    transcript = None
-                if (
-                    transcript is not None
-                    and transcript.ok
-                    and transcript.members is not None
-                ):
-                    read = read_transcript(transcript.members[TRANSCRIPT_PATH])
-                    if read.events:
-                        rows, files = read.events, dict(read.files or {})
-                        from_transcript = True
-            activity = find_activity(rows)
+            except (GatewayError, ValueError):
+                show_exec = None
+            if show_exec is not None:
+                show = parse_contract_attempts_show(
+                    show_exec.stdout,
+                    show_exec.returncode,
+                    attempt_id=attempt_id,
+                )
+                if show.ok and show.summary is not None:
+                    if manifest_has_action_fields(show.manifest):
+                        manifest_actions = build_id_actions(show.manifest)
+                        remember_action_mode(name, attempt_id, True)
+                    elif contract_predates_action_fields(show.contract):
+                        remember_action_mode(name, attempt_id, False)
+        if manifest_actions is not None:
+            actions, _referenced = manifest_actions
+            activity = find_manifest_activity(actions)
             wanted: list[str] = []
             for ev in (
                 activity.current[-1] if activity.state == "tool" else None,
@@ -1166,16 +875,20 @@ def create_app(
                 if ev is not None and ev.evidence is not None:
                     if ev.evidence.file not in wanted:
                         wanted.append(ev.evidence.file)
-            if wanted and not from_transcript:
+            files: dict[str, bytes] = {}
+            file_error: str | None = None
+            if wanted:
                 try:
                     fetched = await export(wanted)
                 except (GatewayError, ValueError) as exc:
                     file_error = str(exc)
+                    fetched = None
+                if fetched is not None and fetched.ok and fetched.members is not None:
+                    files = fetched.members
+                elif fetched is not None:
+                    file_error = fetched.error
                 else:
-                    if fetched.ok and fetched.members is not None:
-                        files = fetched.members
-                    else:
-                        file_error = fetched.error
+                    file_error = file_error or "Could not read the Attempt archive."
 
             async def read_member(file: str) -> tuple[bytes, bool]:
                 if file not in files:
@@ -1183,18 +896,96 @@ def create_app(
                         file_error or f"{file} is not in the Attempt archive"
                     )
                 data = files[file]
-                return (
-                    data[:ARTIFACT_PREVIEW_CAP],
-                    len(data) > ARTIFACT_PREVIEW_CAP,
-                )
+                return data[:ACTIVITY_EVIDENCE_CAP], len(data) > ACTIVITY_EVIDENCE_CAP
 
             view = await preview_view(activity, read_member, datetime.now(UTC))
             return page(
                 activity=activity,
                 log_url=contract_attempt_url(name, attempt_id),
+                log_file_query=False,
                 error=None,
+                time_unknown=activity.time_unknown,
                 **view,
             )
+        # The same Now / Last call panes as a legacy instance (ADR 0017),
+        # read from the Attempt Archive: its events, then the (at most
+        # four) Evidence files they name, in one more exec. When the
+        # archive cannot be read, the snapshot-only widget stays.
+        try:
+            events = await export([EVENTS_PATH])
+        except (GatewayError, ValueError) as exc:
+            events = None
+            archive_error = f"Could not read the Attempt archive: {exc}"
+        else:
+            archive_error = events.error
+        if events is None or not events.ok or events.members is None:
+            return contract_page(
+                contract,
+                error=None,
+                last_activity_age=age_text,
+                archive_error=archive_error,
+            )
+        rows = read_archive_events(events.members[EVENTS_PATH])
+        files: dict[str, bytes] = {}
+        file_error: str | None = None
+        from_transcript = False
+        if not has_evidence(rows):
+            # No tool calls in the events (coding-agent): read them from
+            # the transcript, Evidence included, in one more exec. When
+            # it cannot be read, the events alone show the latest step.
+            try:
+                transcript = await export([TRANSCRIPT_PATH])
+            except (GatewayError, ValueError):
+                transcript = None
+            if (
+                transcript is not None
+                and transcript.ok
+                and transcript.members is not None
+            ):
+                read = read_transcript(transcript.members[TRANSCRIPT_PATH])
+                if read.events:
+                    rows, files = read.events, dict(read.files or {})
+                    from_transcript = True
+        activity = find_activity(rows)
+        wanted: list[str] = []
+        for ev in (
+            activity.current[-1] if activity.state == "tool" else None,
+            activity.last_call,
+            activity.last_result,
+            activity.last_message,
+        ):
+            if ev is not None and ev.evidence is not None:
+                if ev.evidence.file not in wanted:
+                    wanted.append(ev.evidence.file)
+        if wanted and not from_transcript:
+            try:
+                fetched = await export(wanted)
+            except (GatewayError, ValueError) as exc:
+                file_error = str(exc)
+            else:
+                if fetched.ok and fetched.members is not None:
+                    files = fetched.members
+                else:
+                    file_error = fetched.error
+
+        async def read_member(file: str) -> tuple[bytes, bool]:
+            if file not in files:
+                raise FileNotFoundError(
+                    file_error or f"{file} is not in the Attempt archive"
+                )
+            data = files[file]
+            return (
+                data[:ARTIFACT_PREVIEW_CAP],
+                len(data) > ARTIFACT_PREVIEW_CAP,
+            )
+
+        view = await preview_view(activity, read_member, datetime.now(UTC))
+        return page(
+            activity=activity,
+            log_url=contract_attempt_url(name, attempt_id),
+            error=None,
+            **view,
+        )
 
     @app.get("/instances/{name}/stats", response_class=HTMLResponse)
     async def instance_stats(request: Request, name: str) -> Response:
