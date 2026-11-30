@@ -20,14 +20,11 @@
    cockpit is one column in module order 01 to 06 (see style.css). Each
    module is a collapsible `.vc-module` card: a `<details>` with a mono
    `<summary class="vc-module-bar">` title and a stable
-   `data-persist="cockpit-NN"` key (the unsupported-schema variant reuses
-   the logical-module keys), so the collapsed state is remembered per module
-   (see drawer.js). Every module renders in every state, so a number always
+   `data-persist="cockpit-NN"` key, so the collapsed state is remembered
+   per module (see drawer.js). Every module renders in every state, so a
+   number always
    names the same module (03 Activity is a placeholder without a current
    attempt). #}
-{% macro fig(f) -%}
-<span class="figure">{{ f.text }}{% if f.basis and f.basis != f.text %} <span class="basis">{{ f.basis }}</span>{% endif %}</span>
-{%- endmacro %}
 {% macro cfig(f) -%}
 <span class="figure{% if f.state == "unknown" %} figure-unknown{% elif f.state == "na" %} figure-na{% endif %}"{% if f.reason %} title="{{ f.reason }}"{% endif %}>{{ f.text }}{% if f.basis %} <span class="basis">{{ f.basis }}</span>{% endif %}</span>
 {%- endmacro %}
@@ -36,9 +33,6 @@
 {%- endmacro %}
 {% macro logs_icon() -%}
 <svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 1.5h6L13 5v9.5H3.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M9.5 1.5V5H13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M5.5 8h5M5.5 10.5h5M5.5 13h3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
-{%- endmacro %}
-{% macro live_icon() -%}
-<svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1 8.5h3l1.8-5 3.4 9 1.8-4H15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
 {%- endmacro %}
 {% if row is none %}
 <aside id="drawer" class="drawer" data-scroll-key="drawer" data-instance="{{ name }}"
@@ -65,7 +59,6 @@
   </div>
 </aside>
 {% else %}
-{% set d = row.drawer %}
 <aside id="drawer" class="drawer" data-scroll-key="drawer" data-instance="{{ row.name }}"
        hx-get="/instances/{{ row.name | urlencode }}"
        hx-trigger="sse:fleet"
@@ -74,7 +67,6 @@
        hx-swap="innerHTML"
        hx-disinherit="*">
   <div class="drawer-inner">
-  {% if row.path == "contract" %}
   <div class="drawer-head">
     <div class="vc-cockpit-id">
       <button type="button" class="drawer-back" onclick="closeDrawer()">← Fleet Matrix</button>
@@ -308,241 +300,6 @@
   </details>
   </div>
   </div>
-  {% else %}
-  <div class="drawer-head">
-    <div class="vc-cockpit-id">
-      <button type="button" class="drawer-back" onclick="closeDrawer()">← Fleet Matrix</button>
-      <div class="vc-unit">
-        <span class="vc-unit-kicker">Unit cockpit // {{ d.repository }}{% if d.agent_version %} · v{{ d.agent_version }}{% endif %}</span>
-        <h2 class="drawer-title">{{ row.name }}</h2>
-      </div>
-      <span class="pill pill-{{ row.reach|replace(" ", "-") }}">{{ row.reach }}</span>
-    </div>
-    <p class="drawer-subtitle vc-cockpit-headline"><span class="vc-hl-label">Status headline</span> <strong>{{ row.headline }}</strong></p>
-    <div class="vc-cockpit-actions">
-      <a class="btn" href="/instances/{{ row.name | urlencode }}/history">{{ logs_icon() }}<span>Logs</span></a>
-      {% if row.live_url %}<a class="btn btn-live" href="{{ row.live_url }}">{{ live_icon() }}<span>Live #{{ row.live_issue }}</span></a>{% endif %}
-      <button type="button" class="drawer-close" onclick="closeDrawer()" aria-label="Close drawer">×</button>
-    </div>
-  </div>
-  {% if d.unsupported_schema is not none %}
-  <div class="vc-cockpit-grid">
-  <details class="drawer-section vc-module" open data-persist="cockpit-04">
-    <summary class="vc-module-bar"><h3>01 // Current attempt</h3></summary>
-    <div class="vc-module-body">
-    <p class="hint">unsupported schema v{{ d.unsupported_schema }}: showing only the
-    stable fields (repository, agent version).</p>
-    </div>
-  </details>
-  <details class="drawer-section vc-module" open data-persist="cockpit-01">
-    <summary class="vc-module-bar"><h3>02 // Control</h3></summary>
-    <div class="vc-module-body">
-    <dl class="facts">
-      <div><dt>Repository</dt><dd>{{ d.repository }}</dd></div>
-      <div><dt>Agent version</dt><dd>{{ d.agent_version }}</dd></div>
-    </dl>
-    </div>
-  </details>
-  <details class="drawer-section vc-module" open data-persist="cockpit-06">
-    <summary class="vc-module-bar"><h3>03 // Recent events</h3></summary>
-    <div class="vc-module-body">
-    <p class="hint">unavailable</p>
-    </div>
-  </details>
-  </div>
-  {% else %}
-  <div class="vc-cockpit-grid">
-  <div class="vc-cockpit-col" data-col="control">
-  <details class="drawer-section ctl vc-module" id="control-console-{{ ctl_slug }}" hx-preserve open data-persist="cockpit-01">
-    <summary class="vc-module-bar"><h3>01 // Control console</h3></summary>
-    <div class="vc-module-body">
-    <div class="ctl-feedback" id="ctl-feedback-{{ ctl_slug }}"></div>
-    <div class="ctl-body" id="ctl-body-{{ ctl_slug }}"
-         hx-get="/instances/{{ row.name | urlencode }}/control"
-         hx-trigger="load, sse:fleet[!this.querySelector('.ctl-confirm') && !this.contains(document.activeElement)]"
-         hx-swap="innerHTML">
-      <p class="hint">Loading control…</p>
-    </div>
-    </div>
-  </details>
-  <details class="drawer-section vc-module" open data-persist="cockpit-02">
-    <summary class="vc-module-bar"><h3>02 // Identity &amp; last attempt</h3></summary>
-    <div class="vc-module-body">
-    <h4>Identity &amp; Intake</h4>
-    {% if d.control_state == "missing" %}
-    <p class="hint">Control unavailable</p>
-    {% elif d.control_state == "na" %}
-    <p class="hint">Control n/a</p>
-    {% else %}
-    <dl class="facts">
-      <div><dt>Repository</dt><dd>{{ d.repository }}</dd></div>
-      <div><dt>Agent version</dt><dd>{{ d.agent_version }}</dd></div>
-      <div><dt>Intake</dt><dd>{{ d.intake }}{% if d.intake_stale %} <span class="stale-tag">stale</span>{% endif %}</dd></div>
-      <div><dt>Stop plan</dt><dd>{{ d.stop_plan }}</dd></div>
-      <div><dt>Handoff</dt><dd>{{ d.handoff_text }}</dd></div>
-    </dl>
-    {% endif %}
-  {% if d.recovery_present %}
-    <h4>Recovery hold</h4>
-    <dl class="facts">
-      <div><dt>Issue</dt><dd>{% if d.recovery_issue is not none %}#{{ d.recovery_issue }}{% endif %}{% if d.recovery_phase %} · {{ d.recovery_phase }}{% endif %}{% if d.recovery_branch %} · {{ d.recovery_branch }}{% endif %}</dd></div>
-      <div><dt>Reason</dt><dd>{% if d.recovery_reason %}{{ d.recovery_reason }}{% else %}held{% endif %}</dd></div>
-      {% if d.recovery_next_action %}<div><dt>Next action</dt><dd><code id="recovery-next-action">{{ d.recovery_next_action }}</code> <button type="button" onclick="copyNextAction()">Copy</button></dd></div>{% endif %}
-    </dl>
-  {% else %}
-    <h4>Active attempt</h4>
-    <dl class="facts">
-      <div><dt>Attempt</dt><dd>{{ d.active_text }}</dd></div>
-    </dl>
-  {% endif %}
-    <h4>Last finished attempt</h4>
-    {% if d.last_present %}
-    <dl class="facts">
-      <div><dt>Issue</dt><dd>{% if d.last_issue is not none %}#{{ d.last_issue }}{% endif %}{% if d.last_title %} · {{ d.last_title }}{% endif %}</dd></div>
-      <div><dt>Outcome</dt><dd>{{ d.last_outcome }}</dd></div>
-      <div><dt>Tokens</dt><dd>{{ fig(d.last_tokens) }} (turns {{ fig(d.last_turns) }})</dd></div>
-      <div><dt>Finished at</dt><dd>{{ d.last_finished_at }}</dd></div>
-      <div><dt>Pull request</dt><dd>{% if d.last_pr_number is not none %}#{{ d.last_pr_number }}{% if d.last_pr_url %} (<a href="{{ d.last_pr_url }}">{{ d.last_pr_url }}</a>){% endif %}{% else %}none{% endif %}</dd></div>
-    </dl>
-    {% else %}
-    <p class="hint">none</p>
-    {% endif %}
-    </div>
-  </details>
-  </div>
-  <div class="vc-cockpit-col" data-col="telemetry">
-  {% set activity_id = "activity-" ~ (row.name | replace(" ", "-") | replace(".", "-")) %}
-  {% if row.live_url %}
-  <div id="{{ activity_id }}" hx-preserve>
-    <details class="activity vc-module" open data-activity-group="activity" data-persist="cockpit-03">
-      <summary class="vc-module-bar"><h3 class="activity-label">03 // Activity</h3> <span id="{{ activity_id }}-sum" class="activity-sum"></span></summary>
-      <div class="activity-body" data-scroll-key="activity-body"
-           hx-get="/instances/{{ row.name | urlencode }}/activity" hx-trigger="load, sse:fleet[document.visibilityState === 'visible' && (!this.closest('details') || this.closest('details').open)]" hx-target="this" hx-swap="innerHTML">
-        <p class="hint">Loading activity…</p>
-      </div>
-    </details>
-  </div>
-  {% else %}
-  {# Without a current Attempt log the module keeps its slot and number but
-     neither polls nor preserves: the live widget above carries the
-     `hx-preserve` id, so it swaps in fresh once an attempt starts. #}
-  <details class="drawer-section vc-module" data-activity-idle open data-persist="cockpit-03">
-    <summary class="vc-module-bar"><h3>03 // Activity</h3></summary>
-    <div class="vc-module-body">
-    <p class="hint">No attempt in progress.</p>
-    </div>
-  </details>
-  {% endif %}
-  <details class="drawer-section vc-module" open data-persist="cockpit-04">
-    <summary class="vc-module-bar"><h3>04 // Current attempt</h3></summary>
-    <div class="vc-module-body">
-    {% if d.current_state != "active" %}
-    <p class="hint">{% if d.current_state == "na" %}No current attempt (n/a){% else %}Current attempt unavailable{% endif %}</p>
-    {% else %}
-    <p class="attempt-head">{% if d.issue_number is not none %}#{{ d.issue_number }} · {% endif %}{{ d.issue_title }}</p>
-    {% if d.budget_has_bar %}
-    <div class="budget-bar{% if d.budget_hatched %} hatched{% endif %}" role="img" aria-label="budget {{ d.budget_used.text }} of {{ d.hard_ceiling.text }}">
-      <div class="budget-fill" style="width: {{ d.budget_used_pct }}%"></div>
-      {% if d.budget_has_tick %}<div class="budget-tick" style="left: {{ d.budget_soft_pct }}%"></div>{% endif %}
-    </div>
-    {% endif %}
-    <dl class="facts">
-      <div><dt>Budget used</dt><dd>{{ fig(d.budget_used) }}</dd></div>
-      <div><dt>Measured</dt><dd>{{ fig(d.budget_measured) }}</dd></div>
-      <div><dt>Estimated remainder</dt><dd>{{ fig(d.budget_estimated) }}</dd></div>
-      <div><dt>Hard ceiling</dt><dd>{{ fig(d.hard_ceiling) }}</dd></div>
-      <div><dt>Soft threshold</dt><dd>{{ fig(d.soft_threshold) }}</dd></div>
-      <div><dt>Soft rule</dt><dd>{{ d.soft_rule }}</dd></div>
-      <div><dt>Soft crossed</dt><dd>{% if d.soft_crossed %}yes, at {{ d.crossed_at }} ({{ fig(d.crossed_at_tokens) }}){% else %}no{% endif %}</dd></div>
-      <div><dt>Turns</dt><dd>{{ fig(d.turns) }} (max {{ fig(d.turns_max) }})</dd></div>
-      <div><dt>Cache hit rate</dt><dd>{{ fig(d.cache_hit) }}{% if d.cache_counted is not none %} ({{ d.cache_counted }} responses){% endif %}</dd></div>
-      <div><dt>Rate limit headroom</dt><dd>{{ fig(d.rate_limit) }}{% if d.rate_limit_reason %} ({{ d.rate_limit_reason }}){% endif %}</dd></div>
-    </dl>
-    <h4>Main context</h4>
-    {% if d.context_scale_has_bar %}
-    <div class="budget-bar ctx-bar{% if d.context_hatched %} hatched{% endif %}" role="img" aria-label="main context {{ d.ctx_main.text }} of {{ d.context_scale.text }}">
-      <div class="budget-fill{% if d.context_hot %} is-hot{% endif %}" style="width: {{ d.context_scale_used_pct }}%"></div>
-      {% if d.context_scale_compared_pct is not none %}<div class="budget-tick" style="left: {{ d.context_scale_compared_pct }}%" title="auto-compact threshold {{ d.context_compared.text }}"></div>{% endif %}
-      {% if d.context_scale_peak_pct is not none %}<div class="budget-peak" style="left: {{ d.context_scale_peak_pct }}%" title="peak {{ d.ctx_peak.text }}"></div>{% endif %}
-    </div>
-    <p class="ctx-scale">0 … {{ d.context_scale.text }} (Model Context Window) · red tick: auto-compact threshold · grey tick: peak</p>
-    {% endif %}
-    <dl class="facts">
-      <div><dt>Main context</dt><dd>{{ fig(d.ctx_main) }}</dd></div>
-      <div><dt>Usable Threshold</dt><dd>{{ fig(d.context_threshold) }}</dd></div>
-      <div><dt>Handoff Threshold <span class="native-tag">native</span></dt><dd>{{ fig(d.handoff_threshold) }}</dd></div>
-      {% if d.ctx_auto_compact.text not in ("unavailable", "n/a") %}<div><dt>Auto-compact threshold <span class="native-tag">native</span></dt><dd>{{ fig(d.ctx_auto_compact) }}</dd></div>{% endif %}
-      <div><dt>Model Context Window</dt><dd>{{ fig(d.ctx_window) }}</dd></div>
-      <div><dt>Peak</dt><dd>{{ fig(d.ctx_peak) }}</dd></div>
-      <div><dt>Handoffs</dt><dd>{{ fig(d.continuation_index) }}</dd></div>
-      <div><dt>Sub-agents</dt><dd>{{ fig(d.subagents_running) }}</dd></div>
-    </dl>
-    <h4>Spend by origin</h4>
-    <p class="hint">This backend reports no per-origin spend (<code>budget.by_origin</code> absent).</p>
-    {% if d.tokens %}
-    <h4>Tokens by category</h4>
-    <dl class="facts">
-      {% for cat in d.tokens %}
-      <div><dt>{{ cat.name }}</dt><dd>{{ fig(cat.figure) }}</dd></div>
-      {% endfor %}
-    </dl>
-    {% endif %}
-    {% if d.compactions_count not in ("unavailable", "n/a") %}
-    <h4>Other figures</h4>
-    <dl class="facts">
-      <div><dt>Compactions</dt><dd>{{ d.compactions_count }}{% if d.compactions_last_at %} (last {{ d.compactions_last_at }}{% if d.compactions_last_trigger %}, {{ d.compactions_last_trigger }}{% endif %}: {{ d.compactions_last_pre.text }} → {{ d.compactions_last_post.text }}){% endif %}</dd></div>
-    </dl>
-    {% endif %}
-    {% if d.subagents %}
-    <h4>Subagent contexts</h4>
-    <dl class="facts">
-      {% for sub in d.subagents %}
-      <div class="subagent"><dt title="{{ sub.slot }}"><span class="sub-id">{{ sub.slot }}</span><span class="sub-kind">{{ sub.kind }}{% if sub.running %} · <strong>running</strong>{% endif %}</span></dt><dd>{{ fig(sub.figure) }}</dd></div>
-      {% endfor %}
-    </dl>
-    {% endif %}
-    {% endif %}
-    {% if d.control_state != "missing" and d.control_state != "na" %}
-    <dl class="facts">
-      <div><dt>Consecutive errors</dt><dd>{{ d.errors_text }}</dd></div>
-      <div><dt>Handoff status</dt><dd>{{ d.handoff_text }}</dd></div>
-    </dl>
-    {% endif %}
-    </div>
-  </details>
-  </div>
-  <div class="vc-cockpit-col" data-col="history">
-  {% set slot_id = "stats-" ~ (row.name | replace(" ", "-") | replace(".", "-")) %}
-  <details class="drawer-section vc-module" open data-persist="cockpit-05">
-  <summary class="vc-module-bar"><h3>05 // Attempt statistics</h3></summary>
-  <div class="vc-module-body">
-  <div id="{{ slot_id }}" hx-preserve
-       hx-get="/instances/{{ row.name | urlencode }}/stats" hx-trigger="load" hx-swap="innerHTML">
-    <p class="hint"><a href="/instances/{{ row.name | urlencode }}/history">Attempt history</a> · Loading…</p>
-  </div>
-  </div>
-  </details>
-  <details class="drawer-section vc-module" open data-persist="cockpit-06">
-    <summary class="vc-module-bar"><h3>06 // Recent events</h3></summary>
-    <div class="vc-module-body">
-    {% if d.events %}
-    <ul class="events">
-      {% for ev in d.events %}
-      <li><span class="ev-time" title="{{ ev.timestamp }}">{{ ev.short_time }}</span> <span class="ev-level">{{ ev.level }}</span> <span class="ev-name">{{ ev.name }}</span> <span class="ev-text">{{ ev.text }}</span></li>
-      {% endfor %}
-    </ul>
-    {% if d.events_total > 20 %}<p class="hint">Showing the latest 20 of {{ d.events_total }}{% if d.truncated %} (older trimmed){% endif %}.</p>
-    {% elif d.truncated %}<p class="hint">Older events were trimmed (truncated snapshot).</p>{% endif %}
-    {% else %}
-    <p class="hint">No recent events.</p>
-    {% if d.truncated %}<p class="hint">Older events were trimmed (truncated snapshot).</p>{% endif %}
-    {% endif %}
-    </div>
-  </details>
-  </div>
-  </div>
-  {% endif %}
-  {% endif %}
   </div>
 </aside>
 {% endif %}
