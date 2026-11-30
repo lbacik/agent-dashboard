@@ -17,7 +17,6 @@ import copy
 import json
 import time
 
-import pytest
 from contract_replay import ReplayProcessRunner
 from fastapi.testclient import TestClient
 
@@ -69,15 +68,6 @@ def _instance(name: str = "web-1", container: str = "abc123") -> ManagedInstance
         exec_user="agent",
         backend="coding-agent",
    )
-
-
-@pytest.fixture(autouse=True)
-def _forget_action_modes():
-    from agent_dashboard.contract_activity import clear_action_modes
-
-    clear_action_modes()
-    yield
-    clear_action_modes()
 
 
 def _export_failure(attempt_id: str = "#42/1") -> dict:

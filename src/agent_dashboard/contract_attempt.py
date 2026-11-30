@@ -280,6 +280,11 @@ class ContractAttemptShow:
     manifest_warnings: tuple[str, ...] = ()
     #: The reply envelope's ``contract`` version (e.g. ``"1.2"``), or None.
     contract: str | None = None
+    #: The manifest member exactly as the authorized reply carried it: every
+    #: member dict, unknown fields and quarantined original values included.
+    #: The complete-manifest download serves this list, never a rebuild from
+    #: the sanitized ``manifest`` entries above.
+    raw_manifest: tuple[Any, ...] = ()
 
 
 def format_manifest_size(size: int) -> str:
@@ -337,6 +342,7 @@ def _read_manifest_entry(entry: Any, index: int = 0) -> ContractManifestEntry | 
         value = entry.get(field)
         return value if isinstance(value, str) and value else None
 
+    links = {field: _link(field) for field in LINK_FIELD_NAMES}
     return ContractManifestEntry(
         kind=kind,
         path=path,
@@ -344,12 +350,8 @@ def _read_manifest_entry(entry: Any, index: int = 0) -> ContractManifestEntry | 
         media_type=media_type,
         sha256=sha256,
         size_text=format_manifest_size(size),
-        at=_link("at"),
-        call_id=_link("call_id"),
-        tool=_link("tool"),
-        origin=_link("origin"),
-        conversation=_link("conversation"),
         index=index,
+        **links,  # type: ignore[arg-type]
     )
 
 
@@ -411,6 +413,11 @@ def parse_contract_attempts_show(
     problems = documents.validate_attempts_show(result)
     manifest_warnings: tuple[str, ...] = ()
     ambiguous_positions: frozenset[int] = frozenset()
+    # The manifest exactly as the authorized reply carried it, kept before
+    # any quarantine below rewrites it: unknown fields and quarantined
+    # original values survive for the complete-manifest download.
+    raw = result.get("manifest")
+    raw_manifest: tuple[Any, ...] = tuple(raw) if isinstance(raw, list) else ()
     if problems != []:
         # A failure confined to optional action metadata quarantines just
         # those fields (with warnings) instead of rejecting the manifest;
@@ -424,11 +431,7 @@ def parse_contract_attempts_show(
         sanitized, manifest_warnings, ambiguous_positions = sanitize_manifest_links(
             result.get("manifest"), sealed=sealed_hint
         )
-        resanitized = (
-            {**result, "manifest": sanitized}
-            if isinstance(result, dict)
-            else result
-        )
+        resanitized = {**result, "manifest": sanitized}
         if documents.validate_attempts_show(resanitized) == []:
             result = resanitized
             problems = []
@@ -472,6 +475,7 @@ def parse_contract_attempts_show(
             if isinstance(payload.get("contract"), str)
             else None
         ),
+        raw_manifest=raw_manifest,
     )
 
 

@@ -43,6 +43,7 @@ from .breadcrumbs import contract_attempt_trail, history_trail
 from .charts import SHAPE_GLYPHS
 from .config import Settings
 from .contract_actions import (
+    TIMELINE_PAGE_SIZE,
     build_heuristic_actions,
     build_id_actions,
     manifest_has_action_fields,
@@ -51,16 +52,16 @@ from .contract_actions import (
 from .contract_activity import (
     EVENTS_PATH,
     TRANSCRIPT_PATH,
+    ActionModeCache,
     fetch_members,
     find_manifest_activity,
     has_evidence,
-    known_action_mode,
     read_archive_events,
     read_transcript,
-    remember_action_mode,
 )
 from .contract_attempt import (
     ARTIFACT_PREVIEW_CAP,
+    VerifiedArtifact,
     artifact_render_kind,
     contract_predates_action_fields,
     fetch_verified_artifact,
@@ -988,6 +989,7 @@ def create_app(
             activity=activity,
             log_url=contract_attempt_url(name, attempt_id),
             error=None,
+            time_unknown=activity.time_unknown,
             **view,
         )
 
@@ -1231,6 +1233,112 @@ def create_app(
 
     # NOTE: the artifact routes must stay registered before the Attempt
     # page route: its {attempt_id:path} also matches the "/artifact" suffix.
+    async def _resolve_contract_show(
+        name: str,
+        attempt_id: str,
+        *,
+        on_error,
+        store: bool = False,
+        require_exec_user: bool = False,
+    ):
+        """Authorized show shared by the contract Attempt routes.
+
+        Guards run before any gateway argv exists: the instance row lookup,
+        the contract-instance check, the Attempt ID shape, then membership
+        (the instance listed the ID). ``require_exec_user`` adds the
+        exec-user check the Attempt page needs before any show exec. Then
+        the show itself: a sealed-cache hit re-parsed through the same
+        validators as live (a corrupt, foreign or unsealed entry reads as a
+        miss and the entry is dropped), else one online or offline
+        ``attempts show`` exec; ``store`` writes a sealed show to the cache.
+
+        Returns ``(row, show, from_cache)``. Guard and show failures return
+        ``on_error(kind, message, status, row)``, where kind names the
+        failed step (``unknown_instance``, ``legacy_instance``,
+        ``invalid_id``, ``unknown_attempt``, ``missing_user`` or ``show``)
+        and row is None only for an unknown instance. The conventional
+        status is 404 for an unknown instance, a legacy instance, an
+        invalid reference or an unknown Attempt, 404 for a missing Attempt
+        show and 200 otherwise; a route whose established status differs
+        (the transcript fragment answers an unknown instance with 200)
+        maps the kind to its own status.
+        """
+        rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
+        row = find_row(rows, name)
+        if row is None:
+            return on_error(
+                "unknown_instance",
+                f"Unknown Managed instance {name!r}: it is unknown or was removed.",
+                404,
+                None,
+            )
+        if not is_contract_row(row):
+            return on_error("legacy_instance", LEGACY_ATTEMPT_MESSAGE, 404, row)
+        try:
+            validate_attempt_id_shape(attempt_id)
+        except ValueError as exc:
+            return on_error("invalid_id", f"Invalid attempt ID: {exc}", 404, row)
+        try:
+            validate_contract_attempt_id(attempt_id, known_attempt_ids(name))
+        except ValueError:
+            return on_error(
+                "unknown_attempt",
+                f"Unknown Attempt {attempt_id!r} for instance {name!r}: "
+                "the instance did not list it. Open the Attempt history first.",
+                404,
+                row,
+            )
+        if require_exec_user and not row.exec_user:
+            return on_error(
+                "missing_user",
+                f"Attempt {attempt_id!r} is unavailable for this instance: "
+                "its exec user is missing.",
+                200,
+                row,
+            )
+        key = sealed_cache_key(row, attempt_id)
+        show = None
+        if key is not None:
+            assert sealed_archive_cache is not None
+            show = cached_attempt_show(key, attempt_id)
+        if show is not None:
+            return (row, show, True)
+        try:
+            if row.state != "running":
+                show_exec, show_error = await _offline_show(row, attempt_id)
+                if show_error is not None:
+                    return on_error("show", show_error, 200, row)
+                assert show_exec is not None
+            else:
+                show_exec = await gw.contract_attempt_show(
+                    row.container_id, row.exec_user, attempt_id
+                )
+        except (GatewayError, ValueError) as exc:
+            return on_error(
+                "show", f"Could not read the Attempt: {exc}", 200, row
+            )
+        show = parse_contract_attempts_show(
+            show_exec.stdout, show_exec.returncode, attempt_id=attempt_id
+        )
+        if not show.ok:
+            return on_error(
+                "show",
+                show.error or "Could not read the Attempt.",
+                404 if show.not_found else 200,
+                row,
+            )
+        if (
+            store
+            and key is not None
+            and show.summary is not None
+            and show.summary.sealed
+        ):
+            assert sealed_archive_cache is not None
+            raw = raw_show_result(show_exec.stdout)
+            if raw is not None:
+                sealed_archive_cache.store_show(key, raw[0], raw[1])
+        return (row, show, False)
+
     async def contract_artifact_source(
         name: str, attempt_id: str, path: str
     ) -> tuple:
@@ -1663,20 +1771,23 @@ def create_app(
             },
         )
 
-    async def _fetch_verified_entry(row, show, entry, sealed, attempt_id):
+    async def _fetch_verified_entry(row, entry, sealed, attempt_id):
         """One verified archive member for the Attempt page (online/offline).
 
         Runs one ``attempts export --path`` exec (or the offline helper for a
         stopped row) and verifies the member against its show-manifest entry,
-        with the torn-read retry. Returns a :class:`VerifiedArtifact`; gateway
-        failures raise to the caller. Never caches unsealed content.
+        with the torn-read retry. Returns a :class:`VerifiedArtifact`: an
+        offline inspection failure reads as ``ok=False``, while export
+        gateway failures propagate to the caller. Never caches unsealed
+        content.
         """
         if row.state != "running":
             info, inspect_error = await _offline_inspect(row)
             if inspect_error is not None:
-                from .contract_attempt import VerifiedArtifact as _VA
-
-                return _VA(ok=False, error=f"Could not export the Attempt archive: {inspect_error}")
+                return VerifiedArtifact(
+                    ok=False,
+                    error=f"Could not export the Attempt archive: {inspect_error}",
+                )
             assert info is not None
             lock = _offline_lock_for(row.container_id)
 
@@ -1710,89 +1821,32 @@ def create_app(
         return f"{base}/transcript?{query}", f"{base}/transcript?{query}&download=1"
 
     @app.get("/instances/{name}/attempt/{attempt_id:path}/manifest")
-    async def contract_manifest_download(
-        request: Request, name: str, attempt_id: str
-    ) -> Response:
+    async def contract_manifest_download(name: str, attempt_id: str) -> Response:
         """Download the complete archive manifest as JSON.
 
         The manifest is the authorized ``attempts show`` result (the instance
-        listed the Attempt ID first), never the per-member export stream, so
-        ``manifest.json`` needs no archive membership. Sealed shows may be
-        served from the cache; anything else runs one show exec.
+        listed the Attempt ID first), served exactly as the reply carried
+        it: unknown fields and quarantined original values included. Never
+        the per-member export stream, so ``manifest.json`` needs no archive
+        membership. Sealed shows may be served from the cache; anything else
+        runs one show exec.
         """
-        _ = request
-        rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
-        row = find_row(rows, name)
-        base = contract_attempt_url(name, attempt_id)
-        _ = base
-        if row is None:
-            return PlainTextResponse(
-                f"Unknown Managed instance {name!r}: it is unknown or was removed.",
-                status_code=404,
-            )
-        if not is_readable_contract_row(row):
-            return PlainTextResponse(UNSUPPORTED_ROW_MESSAGE, status_code=404)
-        try:
-            validate_attempt_id_shape(attempt_id)
-        except ValueError as exc:
-            return PlainTextResponse(f"Invalid attempt ID: {exc}", status_code=404)
-        try:
-            validate_contract_attempt_id(attempt_id, known_attempt_ids(name))
-        except ValueError:
-            return PlainTextResponse(
-                f"Unknown Attempt {attempt_id!r} for instance {name!r}: "
-                "the instance did not list it. Open the Attempt history first.",
-                status_code=404,
-            )
-        key = sealed_cache_key(row, attempt_id)
-        show = None
-        if key is not None:
-            assert sealed_archive_cache is not None
-            show = cached_attempt_show(key, attempt_id)
-        if show is None:
-            try:
-                if row.state != "running":
-                    show_exec, show_error = await _offline_show(row, attempt_id)
-                    if show_error is not None:
-                        return PlainTextResponse(show_error)
-                    assert show_exec is not None
-                else:
-                    show_exec = await gw.contract_attempt_show(
-                        row.container_id, row.exec_user, attempt_id
-                    )
-            except (GatewayError, ValueError) as exc:
-                return PlainTextResponse(f"Could not read the Attempt: {exc}")
-            show = parse_contract_attempts_show(
-                show_exec.stdout, show_exec.returncode, attempt_id=attempt_id
-            )
-            if not show.ok:
-                return PlainTextResponse(
-                    show.error or "Could not read the Attempt.",
-                    status_code=404 if show.not_found else 200,
-                )
+
+        def manifest_error(kind, message, status, row):
+            del kind, row
+            return PlainTextResponse(message, status_code=status)
+
+        resolved = await _resolve_contract_show(
+            name, attempt_id, on_error=manifest_error
+        )
+        if not isinstance(resolved, tuple):
+            return resolved
+        _row, show, _from_cache = resolved
         assert show is not None and show.ok
         doc = {
             "attempt_id": attempt_id,
             "sealed": show.summary.sealed if show.summary is not None else False,
-            "files": [
-                {
-                    "kind": entry.kind,
-                    "path": entry.path,
-                    "size": entry.size,
-                    "media_type": entry.media_type,
-                    "sha256": entry.sha256,
-                    **({"at": entry.at} if entry.at else {}),
-                    **({"call_id": entry.call_id} if entry.call_id else {}),
-                    **({"tool": entry.tool} if entry.tool else {}),
-                    **({"origin": entry.origin} if entry.origin else {}),
-                    **(
-                        {"conversation": entry.conversation}
-                        if entry.conversation
-                        else {}
-                    ),
-                }
-                for entry in show.manifest
-            ],
+            "files": list(show.raw_manifest),
         }
         body = json.dumps(doc, indent=2).encode("utf-8")
         filename = f"manifest-{quote(attempt_id, safe='')}.json"
@@ -1821,7 +1875,6 @@ def create_app(
         fragment never claims an independent manifest ``sha256``: only the
         source transcript was verified.
         """
-        from .contract_attempt import ARTIFACT_PREVIEW_CAP as _CAP
 
         def fragment(error: str | None, status: int = 200, **extra) -> Response:
             return templates.TemplateResponse(
@@ -1848,51 +1901,18 @@ def create_app(
             validate_export_path(synthetic)
         except ValueError:
             return fragment(f"Unknown transcript file {synthetic!r}.", status=404)
-        rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
-        row = find_row(rows, name)
-        if row is None:
-            return fragment(
-                f"Unknown Managed instance {name!r}: it is unknown or was removed."
-            )
-        if not is_readable_contract_row(row):
-            return fragment(UNSUPPORTED_ROW_MESSAGE, status=404)
-        try:
-            validate_attempt_id_shape(attempt_id)
-        except ValueError as exc:
-            return fragment(f"Invalid attempt ID: {exc}", status=404)
-        try:
-            validate_contract_attempt_id(attempt_id, known_attempt_ids(name))
-        except ValueError:
-            return fragment(
-                f"Unknown Attempt {attempt_id!r} for instance {name!r}: "
-                "the instance did not list it. Open the Attempt history first.",
-                status=404,
-            )
-        key = sealed_cache_key(row, attempt_id)
-        show = None
-        if key is not None:
-            assert sealed_archive_cache is not None
-            show = cached_attempt_show(key, attempt_id)
-        if show is None:
-            try:
-                if row.state != "running":
-                    show_exec, show_error = await _offline_show(row, attempt_id)
-                    if show_error is not None:
-                        return fragment(show_error)
-                    assert show_exec is not None
-                else:
-                    show_exec = await gw.contract_attempt_show(
-                        row.container_id, row.exec_user, attempt_id
-                    )
-            except (GatewayError, ValueError) as exc:
-                return fragment(f"Could not read the Attempt: {exc}")
-            show = parse_contract_attempts_show(
-                show_exec.stdout, show_exec.returncode, attempt_id=attempt_id
-            )
-            if not show.ok:
-                return fragment(
-                    show.error, status=404 if show.not_found else 200
-                )
+        def transcript_error(kind, message, status, row):
+            del row
+            if kind == "unknown_instance":
+                return fragment(message)
+            return fragment(message, status=status)
+
+        resolved = await _resolve_contract_show(
+            name, attempt_id, on_error=transcript_error
+        )
+        if not isinstance(resolved, tuple):
+            return resolved
+        row, show, _from_cache = resolved
         assert show is not None and show.ok
         transcript_entry = next(
             (entry for entry in show.manifest if entry.path == TRANSCRIPT_PATH),
@@ -1906,7 +1926,7 @@ def create_app(
         sealed = show.summary.sealed if show.summary is not None else False
         try:
             verified = await _fetch_verified_entry(
-                row, show, transcript_entry, sealed, attempt_id
+                row, transcript_entry, sealed, attempt_id
             )
         except (GatewayError, ValueError) as exc:
             return fragment(f"Could not export the Attempt archive: {exc}")
@@ -1940,16 +1960,16 @@ def create_app(
                 },
             )
         kind = artifact_render_kind("text/plain")
-        preview = content[: _CAP + 1]
-        truncated = len(content) > _CAP
-        preview_bytes = preview[:_CAP]
+        preview = content[: ARTIFACT_PREVIEW_CAP + 1]
+        truncated = len(content) > ARTIFACT_PREVIEW_CAP
+        preview_bytes = preview[:ARTIFACT_PREVIEW_CAP]
         return fragment(
             None,
             filename=synthetic,
             kind=kind,
             media_type="text/plain",
             size_text=f"{len(content)} B",
-            cap_text=f"{_CAP // 1024} KiB",
+            cap_text=f"{ARTIFACT_PREVIEW_CAP // 1024} KiB",
             total_size=len(content),
             truncated=truncated,
             text=preview_bytes.decode("utf-8", errors="replace"),
@@ -1989,7 +2009,6 @@ def create_app(
             show=None,
             manifest=(),
             events_error: str | None = None,
-            page_events=(),
             page_rows=(),
             page_num: int = 1,
             pages: int = 1,
@@ -2009,7 +2028,6 @@ def create_app(
             prev_url: str | None = None,
             next_url: str | None = None,
             manifest_warnings: tuple = (),
-            action_mode: str = "none",
             unreferenced: tuple = (),
             manifest_download_url: str = "",
         ) -> Response:
@@ -2030,7 +2048,6 @@ def create_app(
                     "artifact_urls": contract_artifact_urls,
                     "transcript_urls": _transcript_fragment_urls,
                     "events_error": events_error,
-                    "page_events": page_events,
                     "page_rows": page_rows,
                     "page_num": page_num,
                     "pages": pages,
@@ -2050,7 +2067,6 @@ def create_app(
                     "prev_url": prev_url,
                     "next_url": next_url,
                     "manifest_warnings": manifest_warnings,
-                    "action_mode": action_mode,
                     "unreferenced": unreferenced,
                     "manifest_download_url": manifest_download_url,
                     "breadcrumbs": contract_attempt_trail(name, attempt_id),
@@ -2062,126 +2078,32 @@ def create_app(
             """The filter-free Attempt URL: filters live in the query."""
             return contract_attempt_url(name, attempt_id)
 
-        rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
-        row = find_row(rows, name)
         base = base_url()
-        if row is None:
-            return page(
-                None,
-                f"Unknown Managed instance {name!r}: it is unknown or was removed.",
-                status=404,
-                attempt_url=base,
-                reset_url=base,
-                refresh_url=base,
-            )
-        if not is_readable_contract_row(row):
+
+        def page_error(kind, message, status, row):
+            del kind
             return page(
                 row,
-                UNSUPPORTED_ROW_MESSAGE,
-                status=404,
+                message,
+                status=status,
                 attempt_url=base,
                 reset_url=base,
                 refresh_url=base,
             )
-        if not row.exec_user:
-            return page(
-                row,
-                f"Attempt {attempt_id!r} is unavailable for this instance: "
-                "its exec user is missing.",
-                attempt_url=base,
-                reset_url=base,
-                refresh_url=base,
-            )
-        try:
-            validate_attempt_id_shape(attempt_id)
-        except ValueError as exc:
-            return page(
-                row,
-                f"Invalid attempt ID: {exc}",
-                status=404,
-                attempt_url=base,
-                reset_url=base,
-                refresh_url=base,
-            )
-        try:
-            validate_contract_attempt_id(attempt_id, known_attempt_ids(name))
-        except ValueError:
-            return page(
-                row,
-                f"Unknown Attempt {attempt_id!r} for instance {name!r}: "
-                "the instance did not list it. Open the Attempt history first.",
-                status=404,
-                attempt_url=base,
-                reset_url=base,
-                refresh_url=base,
-            )
+
+        resolved = await _resolve_contract_show(
+            name,
+            attempt_id,
+            on_error=page_error,
+            store=True,
+            require_exec_user=True,
+        )
+        if not isinstance(resolved, tuple):
+            return resolved
+        row, show, from_cache = resolved
         key = sealed_cache_key(row, attempt_id)
-        show = None
         cached_events: bytes | None = None
-        if key is not None:
-            assert sealed_archive_cache is not None
-            show = cached_attempt_show(key, attempt_id)
-
-        async def _read_show_exec():
-            if row.state != "running":
-                exec_result, show_error = await _offline_show(row, attempt_id)
-                if show_error is not None:
-                    raise _ShowReadError(show_error)
-                assert exec_result is not None
-                return exec_result
-            return await gw.contract_attempt_show(
-                row.container_id, row.exec_user, attempt_id
-            )
-
-        class _ShowReadError(Exception):
-            pass
-
-        async def _load_show():
-            try:
-                show_exec = await _read_show_exec()
-            except _ShowReadError as exc:
-                return None, str(exc)
-            except (GatewayError, ValueError) as exc:
-                return None, f"Could not read the Attempt: {exc}"
-            parsed = parse_contract_attempts_show(
-                show_exec.stdout, show_exec.returncode, attempt_id=attempt_id
-            )
-            if not parsed.ok:
-                return None, (parsed.error, parsed.not_found)
-            if (
-                key is not None
-                and parsed.summary is not None
-                and parsed.summary.sealed
-            ):
-                assert sealed_archive_cache is not None
-                raw = raw_show_result(show_exec.stdout)
-                if raw is not None:
-                    sealed_archive_cache.store_show(key, raw[0], raw[1])
-            return parsed, None
-
-        if show is None:
-            loaded, load_error = await _load_show()
-            if loaded is None:
-                assert load_error is not None
-                if isinstance(load_error, tuple):
-                    message, not_found = load_error
-                    return page(
-                        row,
-                        message,
-                        status=404 if not_found else 200,
-                        attempt_url=base,
-                        reset_url=base,
-                        refresh_url=base,
-                    )
-                return page(
-                    row,
-                    load_error,
-                    attempt_url=base,
-                    reset_url=base,
-                    refresh_url=base,
-                )
-            show = loaded
-        else:
+        if from_cache:
             assert sealed_archive_cache is not None and key is not None
             cached_entry = next(
                 (entry for entry in show.manifest if entry.kind == "events"), None
@@ -2190,30 +2112,18 @@ def create_app(
             cached_events = sealed_archive_cache.load_artifact(key, cached_entry.path)
             if cached_events is None and sealed_archive_cache.load_show(key) is None:
                 # A failed read verification dropped the entry: fall back to
-                # a read below (online or offline, like above).
-                show = None
-        if show is None:
-            loaded, load_error = await _load_show()
-            if loaded is None:
-                assert load_error is not None
-                if isinstance(load_error, tuple):
-                    message, not_found = load_error
-                    return page(
-                        row,
-                        message,
-                        status=404 if not_found else 200,
-                        attempt_url=base,
-                        reset_url=base,
-                        refresh_url=base,
-                    )
-                return page(
-                    row,
-                    load_error,
-                    attempt_url=base,
-                    reset_url=base,
-                    refresh_url=base,
+                # a fresh read (online or offline, like above).
+                reloaded = await _resolve_contract_show(
+                    name,
+                    attempt_id,
+                    on_error=page_error,
+                    store=True,
+                    require_exec_user=True,
                 )
-            show = loaded
+                if not isinstance(reloaded, tuple):
+                    return reloaded
+                row, show, from_cache = reloaded
+                assert not from_cache
         events_entry = next(
             (entry for entry in show.manifest if entry.kind == "events"), None
         )
@@ -2310,10 +2220,8 @@ def create_app(
         manifest_by_path = {entry.path: entry for entry in show.manifest}
         actions: tuple = ()
         referenced: frozenset = frozenset()
-        action_mode = "none"
         if manifest_has_action_fields(show.manifest):
             actions, referenced = build_id_actions(show.manifest)
-            action_mode = "id"
         else:
             archive_rows: tuple = ()
             if events_data is not None:
@@ -2325,7 +2233,6 @@ def create_app(
                 actions, referenced = build_heuristic_actions(
                     archive_rows, manifest_by_path, source="manifest"
                 )
-                action_mode = "heuristic"
             elif events_error is None:
                 transcript_entry = next(
                     (
@@ -2338,7 +2245,7 @@ def create_app(
                 if transcript_entry is not None:
                     try:
                         verified = await _fetch_verified_entry(
-                            row, show, transcript_entry, sealed, attempt_id
+                            row, transcript_entry, sealed, attempt_id
                         )
                     except (GatewayError, ValueError):
                         verified = None
@@ -2357,7 +2264,6 @@ def create_app(
                                 manifest_by_path,
                                 source="transcript",
                             )
-                            action_mode = "heuristic-transcript"
         referenced_paths = set(referenced)
         unreferenced = tuple(
             entry for entry in show.manifest if entry.path not in referenced_paths
@@ -2367,29 +2273,14 @@ def create_app(
             getattr(show, "manifest_warnings", ()) or ()
         )
 
-        def _action_matches(action, needle: str) -> bool:
-            """Whether one action matches the ``q`` filter text."""
-            haystacks = [
-                action.tool_text,
-                action.conversation_text,
-                action.origin_text,
-                action.kind_text,
-            ]
-            for member in (action.call, action.result, action.output):
-                if member is not None:
-                    haystacks.append(member.path)
-                    haystacks.append(member.tool)
-                    haystacks.append(member.conversation)
-                    haystacks.append(member.origin)
-            blob = "\n".join(part for part in haystacks if part).lower()
-            return needle in blob
-
         if events_error is not None:
             # The header, the actions (1.2 needs no event bytes) and the
             # collapsed manifest stay visible; only the event stream failed.
             merged = merge_timeline((), actions)
             page_rows, page_num, pages = paginate(
-                merged, request.query_params.get("page", "1"), per_page=200
+                merged,
+                request.query_params.get("page", "1"),
+                per_page=TIMELINE_PAGE_SIZE,
             )
             return page(
                 row,
@@ -2397,7 +2288,6 @@ def create_app(
                 show=show,
                 manifest=show.manifest,
                 events_error=events_error,
-                page_events=(),
                 page_rows=page_rows,
                 page_num=page_num,
                 pages=pages,
@@ -2409,7 +2299,6 @@ def create_app(
                 reset_url=base,
                 refresh_url=base,
                 manifest_warnings=manifest_warnings,
-                action_mode=action_mode,
                 unreferenced=unreferenced,
                 manifest_download_url=manifest_download_url,
             )
@@ -2453,15 +2342,12 @@ def create_app(
                 if member is not None
             }:
                 return False
-            return not needle or _action_matches(action, needle)
+            return not needle or action.matches(needle)
 
         filtered_actions = tuple(action for action in actions if _action_kept(action))
         merged = merge_timeline(filtered, filtered_actions)
         page_rows, page_num, pages = paginate(
-            merged, params.get("page", "1"), per_page=200
-        )
-        page_events = tuple(
-            item.event for item in page_rows if item.kind == "event"
+            merged, params.get("page", "1"), per_page=TIMELINE_PAGE_SIZE
         )
 
         def page_url(number: int | None) -> str:
@@ -2483,7 +2369,6 @@ def create_app(
             None,
             show=show,
             manifest=show.manifest,
-            page_events=page_events,
             page_rows=page_rows,
             page_num=page_num,
             pages=pages,
@@ -2503,7 +2388,6 @@ def create_app(
             prev_url=page_url(page_num - 1) if page_num > 1 else None,
             next_url=page_url(page_num + 1) if page_num < pages else None,
             manifest_warnings=manifest_warnings,
-            action_mode=action_mode,
             unreferenced=unreferenced,
             manifest_download_url=manifest_download_url,
         )

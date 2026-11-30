@@ -73,7 +73,7 @@
 {% if page_rows %}
 <table class="fleet history">
   <thead>
-    <tr><th>#</th><th>Time</th><th>Kind</th><th>Detail</th></tr>
+    <tr><th>#</th><th>Time</th><th>Level</th><th>Kind</th><th>Detail</th></tr>
   </thead>
   <tbody>
     {% for row in page_rows %}
@@ -82,6 +82,7 @@
     <tr>
       <td>{{ ev.seq }}</td>
       <td>{{ ev.time_text }}</td>
+      <td>{% if ev.level_known %}<span class="ev-level lvl-{{ ev.level }}">{{ ev.level }}</span>{% else %}{{ ev.level }}{% endif %}</td>
       <td>{{ ev.event }}{% if ev.is_native %} <span class="native-tag">native</span>{% endif %}</td>
       <td>{{ ev.detail }}</td>
     </tr>
@@ -90,6 +91,7 @@
     <tr>
       <td>{{ action.key }}</td>
       <td>{{ action.timestamp_text }}</td>
+      <td><span class="ev-level lvl-INFO">INFO</span></td>
       <td>{{ action.kind_text }}{% if action.heuristic %} <span class="ev-pair-note">paired by order</span>{% endif %}</td>
       <td>
         {% if action.tool_text %}<span class="ev-tool">{{ action.tool_text }}</span> {% endif %}
@@ -121,7 +123,7 @@
         {% endif %}
       </td>
     </tr>
-    <tr class="evidence-slot-row"><td colspan="4">
+    <tr class="evidence-slot-row"><td colspan="5">
       {% if action.call %}<div class="evidence-slot" id="slot-{{ action.key }}-call"></div>{% endif %}
       {% if action.result %}<div class="evidence-slot" id="slot-{{ action.key }}-result"></div>{% endif %}
       {% if action.output %}<div class="evidence-slot" id="slot-{{ action.key }}-output"></div>{% endif %}

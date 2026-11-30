@@ -234,35 +234,42 @@ def read_transcript(data: bytes) -> TranscriptActivity:
     return TranscriptActivity(tuple(rows), files)
 
 
-#: Remembered per-attempt action mode: True reads Now / Last call from the
-#: 1.2 manifest action fields, False keeps the 1.0/1.1 event parsers. Bounded
-#: so a long-lived dashboard never grows it without limit.
-_ACTION_MODES: dict[tuple[str, str], bool] = {}
-_ACTION_MODE_LIMIT = 256
+#: Bound for one action-mode store, so a long-lived dashboard never grows
+#: it without limit (mirrors the activity-view cache bound).
+ACTION_MODE_LIMIT = 256
 
 
-def known_action_mode(instance: str, attempt_id: str) -> bool | None:
-    """The remembered action mode for one attempt, or None when unseen."""
-    try:
-        return _ACTION_MODES.get((instance, attempt_id))
-    except TypeError:
-        return None
+class ActionModeCache:
+    """Remembered per-attempt action mode, scoped to one dashboard app.
 
+    True reads Now / Last call from the 1.2 manifest action fields, False
+    keeps the 1.0/1.1 event parsers. Bounded with oldest-first eviction, like
+    the other app-scoped caches. Never raises.
+    """
 
-def remember_action_mode(instance: str, attempt_id: str, action: bool) -> None:
-    """Remember one attempt's action mode, evicting the oldest first."""
-    try:
-        key = (instance, attempt_id)
-    except TypeError:
-        return
-    if key not in _ACTION_MODES and len(_ACTION_MODES) >= _ACTION_MODE_LIMIT:
-        _ACTION_MODES.pop(next(iter(_ACTION_MODES)))
-    _ACTION_MODES[key] = bool(action)
+    def __init__(self, limit: int = ACTION_MODE_LIMIT) -> None:
+        self._modes: dict[tuple[str, str], bool] = {}
+        try:
+            self._limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            self._limit = ACTION_MODE_LIMIT
 
+    def known(self, instance: str, attempt_id: str) -> bool | None:
+        """The remembered action mode for one attempt, or None when unseen."""
+        try:
+            return self._modes.get((instance, attempt_id))
+        except TypeError:
+            return None
 
-def clear_action_modes() -> None:
-    """Forget every remembered action mode (tests only)."""
-    _ACTION_MODES.clear()
+    def remember(self, instance: str, attempt_id: str, action: bool) -> None:
+        """Remember one attempt's action mode, evicting the oldest first."""
+        try:
+            key = (instance, attempt_id)
+        except TypeError:
+            return
+        if key not in self._modes and len(self._modes) >= self._limit:
+            self._modes.pop(next(iter(self._modes)))
+        self._modes[key] = bool(action)
 
 
 def _manifest_event(

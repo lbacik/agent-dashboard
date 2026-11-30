@@ -27,11 +27,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from .activity import parse_ts
 from .attempt_log import LogEvent, pair_tool_calls
-from .contract_attempt import ContractManifestEntry
+from .contract_attempt import LINK_FIELD_NAMES, ContractManifestEntry
 
 #: Manifest kinds that describe actions (tool calls, results, model outputs).
 ACTION_KINDS = ("tool_call", "tool_result", "model_output")
@@ -39,13 +39,24 @@ ACTION_KINDS = ("tool_call", "tool_result", "model_output")
 #: Actions per page on the contract Attempt timeline, like the legacy page.
 TIMELINE_PAGE_SIZE = 200
 
+#: One merged timeline row is either a Contract Event or an action.
+RowKind = Literal["event", "action"]
+
+#: One action member slot: the call, its result, or a model output.
+MemberRole = Literal["call", "result", "output"]
+
+#: Where an action member came from: the show manifest, or the transcript
+#: fallback's synthetic in-memory files.
+MemberSource = Literal["manifest", "transcript"]
+
 
 def manifest_has_action_fields(entries: Sequence[Any]) -> bool:
     """Whether any action-kind entry carries 1.2 link fields.
 
     Only ``tool_call``, ``tool_result`` and ``model_output`` entries count:
     link-shaped data anywhere else never switches the timeline or the
-    Activity widget into action mode. Never raises.
+    Activity widget into action mode. The field names come from the single
+    canonical tuple in :mod:`contract_attempt`. Never raises.
     """
     try:
         rows = tuple(entries)
@@ -56,13 +67,7 @@ def manifest_has_action_fields(entries: Sequence[Any]) -> bool:
             continue
         if entry.kind not in ACTION_KINDS:
             continue
-        if (
-            entry.at is not None
-            or entry.call_id is not None
-            or entry.tool is not None
-            or entry.origin is not None
-            or entry.conversation is not None
-        ):
+        if any(getattr(entry, field, None) is not None for field in LINK_FIELD_NAMES):
             return True
     return False
 
@@ -73,13 +78,13 @@ class ActionMember:
 
     path: str
     kind: str
-    role: str  # "call" | "result" | "output"
+    role: MemberRole
     tool: str = ""
     thread: str | None = None
     conversation: str = ""
     origin: str = ""
     timestamp_text: str = ""
-    source: str = "manifest"  # or "transcript" for synthetic fallback slots
+    source: MemberSource = "manifest"
     entry: ContractManifestEntry | None = None
 
 
@@ -96,29 +101,33 @@ class TimelineAction:
     timestamp_text: str = ""
     order: int = 0
 
+    def _member_text(self, field: str) -> str:
+        """The first value any member names for one text field (call first)."""
+        for member in (self.call, self.result, self.output):
+            if member is None:
+                continue
+            try:
+                value = getattr(member, field)
+            except AttributeError:
+                continue
+            if value:
+                return value
+        return ""
+
     @property
     def tool_text(self) -> str:
         """The tool name when any member names one."""
-        for member in (self.call, self.result, self.output):
-            if member is not None and member.tool:
-                return member.tool
-        return ""
+        return self._member_text("tool")
 
     @property
     def conversation_text(self) -> str:
         """The conversation label when any member names one."""
-        for member in (self.call, self.result, self.output):
-            if member is not None and member.conversation:
-                return member.conversation
-        return ""
+        return self._member_text("conversation")
 
     @property
     def origin_text(self) -> str:
         """The origin label when any member names one."""
-        for member in (self.call, self.result, self.output):
-            if member is not None and member.origin:
-                return member.origin
-        return ""
+        return self._member_text("origin")
 
     @property
     def kind_text(self) -> str:
@@ -130,9 +139,51 @@ class TimelineAction:
         ]
         return " + ".join(kinds)
 
+    def matches(self, needle: str) -> bool:
+        """Whether one action matches the ``q`` filter text.
+
+        The match is case-insensitive over the action's tool, conversation,
+        origin and kind texts plus every member's path, tool, conversation
+        and origin. Never raises.
+        """
+        try:
+            haystacks = [
+                self.tool_text,
+                self.conversation_text,
+                self.origin_text,
+                self.kind_text,
+            ]
+            for member in (self.call, self.result, self.output):
+                if member is not None:
+                    haystacks.append(member.path)
+                    haystacks.append(member.tool)
+                    haystacks.append(member.conversation)
+                    haystacks.append(member.origin)
+            blob = "\n".join(part for part in haystacks if part).lower()
+            return needle.lower() in blob
+        except Exception:
+            return False
+
+
+def _rekey(actions: list[TimelineAction]) -> tuple[TimelineAction, ...]:
+    """Number manifest-order actions ``a0``, ``a1``, … preserving order."""
+    return tuple(
+        TimelineAction(
+            key=f"a{position}",
+            call=action.call,
+            result=action.result,
+            output=action.output,
+            paired_exact=action.paired_exact,
+            heuristic=action.heuristic,
+            timestamp_text=action.timestamp_text,
+            order=action.order,
+        )
+        for position, action in enumerate(actions)
+    )
+
 
 def _member_from_entry(
-    entry: ContractManifestEntry, role: str
+    entry: ContractManifestEntry, role: MemberRole
 ) -> ActionMember:
     """One manifest-backed action member."""
     return ActionMember(
@@ -242,28 +293,15 @@ def build_id_actions(
                 ),
                 (entry,),
             )
-    keyed = tuple(
-        TimelineAction(
-            key=f"a{position}",
-            call=action.call,
-            result=action.result,
-            output=action.output,
-            paired_exact=action.paired_exact,
-            heuristic=action.heuristic,
-            timestamp_text=action.timestamp_text,
-            order=action.order,
-        )
-        for position, action in enumerate(actions)
-    )
-    return keyed, frozenset(referenced)
+    return _rekey(actions), frozenset(referenced)
 
 
 def _member_from_row(
     row: LogEvent,
-    role: str,
+    role: MemberRole,
     manifest_by_path: dict[str, ContractManifestEntry],
     *,
-    source: str,
+    source: MemberSource,
 ) -> ActionMember:
     """One fallback action member from an event row naming a file."""
     evidence = row.evidence
@@ -295,7 +333,7 @@ def build_heuristic_actions(
     rows: Sequence[LogEvent],
     manifest_by_path: dict[str, ContractManifestEntry] | None = None,
     *,
-    source: str = "manifest",
+    source: MemberSource = "manifest",
 ) -> tuple[tuple[TimelineAction, ...], frozenset[str]]:
     """Group 1.0/1.1 evidence rows into heuristic actions.
 
@@ -386,27 +424,14 @@ def build_heuristic_actions(
                 ),
                 (row.evidence.file,),
             )
-    keyed = tuple(
-        TimelineAction(
-            key=f"a{position}",
-            call=action.call,
-            result=action.result,
-            output=action.output,
-            paired_exact=action.paired_exact,
-            heuristic=action.heuristic,
-            timestamp_text=action.timestamp_text,
-            order=action.order,
-        )
-        for position, action in enumerate(actions)
-    )
-    return keyed, frozenset(referenced)
+    return _rekey(actions), frozenset(referenced)
 
 
 @dataclass(frozen=True)
 class TimelineRow:
     """One merged timeline row: a Contract Event or an action."""
 
-    kind: str  # "event" | "action"
+    kind: RowKind
     seq: int = 0  # event line number, or action order for undated ties
     event: Any = None
     action: TimelineAction | None = None
