@@ -547,30 +547,26 @@ def test_activity_fetches_events_then_evidence_in_one_batch():
     ]
 
 
-def test_fetch_members_retries_a_torn_read_once():
-    """A member disagreeing with its manifest is fetched once more."""
+def test_fetch_members_reports_a_torn_read_without_a_retry():
+    """A member disagreeing with its manifest reads as an error (issue #231).
+
+    The live widget discards a torn read and keeps the last good result
+    until the next cycle catches up, so there is no retry within the
+    cycle; gateway failures still propagate to the caller.
+    """
 
     async def go():
-        gateway = FakeGateway()
-        gateway.set_contract_archive(
-            "c", ATTEMPT_ID, {"events.jsonl": b'{"at": "t"}\n'}
-        )
-        good = await gateway.contract_attempt_export_members(
-            "c", "agent", ATTEMPT_ID, ["events.jsonl"]
-        )
         calls = 0
 
         async def fetch():
             nonlocal calls
             calls += 1
-            if calls == 1:
-                return ControlExec(stdout=b"truncated-tar", stderr=b"", returncode=0)
-            return good
+            return ControlExec(stdout=b"truncated-tar", stderr=b"", returncode=0)
 
         result = await fetch_members(fetch, ["events.jsonl"], attempt_id=ATTEMPT_ID)
-        assert result.ok
-        assert result.members is not None and "events.jsonl" in result.members
-        assert calls == 2
+        assert not result.ok
+        assert result.members is None
+        assert calls == 1
 
     asyncio.run(go())
 
