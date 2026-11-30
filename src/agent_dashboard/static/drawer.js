@@ -137,33 +137,77 @@ window.addEventListener("popstate", function () {
   });
 })();
 
-/* Drawer Activity widget: the collapsed state survives the drawer's live
-   refresh (the widget lives in an hx-preserve slot, so its <details>
-   keeps its open attribute) and reopening/reload via localStorage. The
-   summary line itself refreshes out-of-band on every poll cycle, so the
-   header stays live while collapsed. */
+/* Cockpit modules collapse: every numbered module is a
+   <details class="vc-module" data-persist="cockpit-NN"> whose bar is a
+   <summary class="vc-module-bar">. The collapsed state survives the drawer's
+   live refresh — it is re-applied to the fresh markup synchronously in the
+   swap handler below, in the same task as the swap, so a collapsed module
+   never flashes open — and it survives reloads and unit switches via one
+   stored boolean per module key in localStorage (plus an in-page memory
+   copy, so toggles still hold for the page session when storage is
+   unavailable). With nothing stored every module renders open, as the
+   server sends it. The command timeline nested inside module 01 is its own
+   <details> with its own key and never touches module state: `toggle` does
+   not bubble, so the listener runs in the capture phase and only answers
+   for the toggled element itself (`e.target`). The Activity summary line
+   itself refreshes out-of-band on every poll cycle, so the header stays
+   live while collapsed. */
 (function () {
-  var KEY = "drawer-activity-open";
-  var load = function () {
+  var LEGACY_ACTIVITY_KEY = "drawer-activity-open";
+  var ACTIVITY_PERSIST = "cockpit-03";
+  var TIMELINE_PERSIST = "control-timeline";
+  var mem = {};
+  var keyFor = function (persist) { return "drawer-" + persist + "-open"; };
+  var load = function (persist) {
+    if (Object.prototype.hasOwnProperty.call(mem, persist)) { return mem[persist]; }
     try {
-      var raw = localStorage.getItem(KEY);
+      var raw = localStorage.getItem(keyFor(persist));
+      if (raw === null && persist === ACTIVITY_PERSIST) {
+        var legacy = localStorage.getItem(LEGACY_ACTIVITY_KEY);
+        if (legacy !== null) {
+          var open = legacy !== "0";
+          try { localStorage.setItem(keyFor(persist), open ? "1" : "0"); } catch (e) {}
+          try { localStorage.removeItem(LEGACY_ACTIVITY_KEY); } catch (e) {}
+          mem[persist] = open;
+          return open;
+        }
+      }
       if (raw === null) { return true; }
-      return raw === "1";
+      return raw !== "0";
     } catch (e) { return true; }
   };
-  var save = function (open) {
-    try { localStorage.setItem(KEY, open ? "1" : "0"); } catch (e) { /* ignore */ }
+  var save = function (persist, open) {
+    mem[persist] = open;
+    try { localStorage.setItem(keyFor(persist), open ? "1" : "0"); } catch (e) { /* ignore */ }
+  };
+  var persistOf = function (el) {
+    if (!el || el.tagName !== "DETAILS" || !el.getAttribute) { return null; }
+    var persist = el.getAttribute("data-persist");
+    if (persist === null) { return null; }
+    if (el.classList && el.classList.contains("vc-module") &&
+        persist.indexOf("cockpit-") === 0) {
+      return persist;
+    }
+    if (el.classList && el.classList.contains("ctl-timeline") &&
+        persist === TIMELINE_PERSIST) {
+      return persist;
+    }
+    return null;
   };
   var apply = function () {
-    var open = load();
-    document.querySelectorAll('[data-activity-group="activity"]').forEach(function (el) {
-      if (el.tagName === "DETAILS" && el.open !== open) { el.open = open; }
+    document.querySelectorAll(
+      'details.vc-module[data-persist^="cockpit-"], details.ctl-timeline[data-persist="control-timeline"]'
+    ).forEach(function (el) {
+      var persist = persistOf(el);
+      if (persist === null) { return; }
+      var open = load(persist);
+      if (el.open !== open) { el.open = open; }
     });
   };
   document.addEventListener("toggle", function (e) {
-    var el = e.target;
-    if (el && el.dataset && el.dataset.activityGroup === "activity") {
-      save(el.open);
+    var persist = persistOf(e.target);
+    if (persist !== null) {
+      save(persist, e.target.open);
     }
   }, true);
   document.addEventListener("htmx:afterSwap", apply);

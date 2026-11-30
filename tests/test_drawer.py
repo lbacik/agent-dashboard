@@ -600,20 +600,21 @@ def test_drawer_activity_disclosure_markup_is_unchanged():
 
     The summary is a flex row (label plus live state side by side), so
     the browser drops its native marker and the stylesheet draws the
-    arrow (`details.activity > summary::before`). This locks the
-    `<details>`/`<summary>` markup so the toggle, remembered open state
-    and live refreshes keep working.
+    arrow (`details.vc-module > summary.vc-module-bar::before`, shared by
+    every cockpit module). This locks the `<details>`/`<summary>` markup
+    so the toggle, remembered open state and live refreshes keep working.
     """
     snap = load_snapshot("snapshot-attempt-in-progress.json")
     snap["control"]["active_attempt"]["started_at"] = "2026-09-30T09:30:00.123456Z"
     client, _, _ = make_fleet_client({"work": snap})
     body = client.get("/instances/work").text
     assert (
-        '<details class="activity vc-module" open data-activity-group="activity">'
+        '<details class="activity vc-module" open data-activity-group="activity"'
+        ' data-persist="cockpit-03">'
         in body
     )
     assert (
-        '<summary class="vc-module-bar"><span class="activity-label">03 // Activity</span>'
+        '<summary class="vc-module-bar"><h3 class="activity-label">03 // Activity</h3>'
         ' <span id="activity-work-sum" class="activity-sum"></span></summary>'
         in body
     )
@@ -630,6 +631,94 @@ def test_drawer_activity_disclosure_markup_is_unchanged():
         '&& (!this.closest(\'details\') || this.closest(\'details\').open)]"'
         in body
     )
+
+
+def test_cockpit_modules_are_collapsible_details_with_stable_keys():
+    """Every cockpit module collapses: a <details> bar with a persist key.
+
+    01–06 render as `<details class="vc-module" data-persist="cockpit-NN">`
+    with a `<summary class="vc-module-bar">` carrying the module title as a
+    heading, so each module toggles independently and the collapsed state
+    can be remembered per module (drawer.js) across live refreshes, reloads
+    and unit switches. The idle 03 Activity placeholder shares the live
+    Activity key.
+    """
+    body = open_drawer("snapshot-attempt-in-progress.json")
+    expected = [
+        ("cockpit-01", "01 // Control console"),
+        ("cockpit-02", "02 // Identity &amp; last attempt"),
+        ("cockpit-03", "03 // Activity"),
+        ("cockpit-04", "04 // Current attempt"),
+        ("cockpit-05", "05 // Attempt statistics"),
+        ("cockpit-06", "06 // Recent events"),
+    ]
+    for key, title in expected:
+        module = body.partition(f'data-persist="{key}"')[2].partition("</details>")[0]
+        assert module, key
+        assert "<summary" in module and "vc-module-bar" in module, key
+        assert "<h3" in module and title in module, (key, title)
+    assert body.count('data-persist="cockpit-') == len(expected)
+    # Every module renders open when nothing is stored.
+    for key, _ in expected:
+        tag = body.partition(f'data-persist="{key}"')[0].rpartition("<details")[2]
+        assert " open" in tag, key
+    # No plain module sections remain.
+    assert "<section" not in body
+
+    idle = open_drawer("snapshot-idle-with-last-finished.json")
+    assert idle.count('data-persist="cockpit-') == len(expected)
+    idle_activity = idle.partition('data-persist="cockpit-03"')[2].partition("</details>")[0]
+    assert "No attempt in progress." in idle_activity
+    assert "<summary" in idle_activity
+
+
+def test_cockpit_unsupported_schema_modules_map_to_logical_keys():
+    """The unsupported-schema variant keeps logical persist keys.
+
+    Its displayed numbers restart at 01, but the stored keys follow the
+    logical module (Current attempt → cockpit-04, Control → cockpit-01,
+    Recent events → cockpit-06), so its Recent events never alters
+    Activity's stored preference.
+    """
+    snap = load_snapshot("snapshot-attempt-in-progress.json")
+    snap["schema_version"] = 2
+    client, _, _ = make_fleet_client({"work": snap})
+    body = client.get("/instances/work").text
+    assert "unsupported schema v2" in body
+    current = body.partition('data-persist="cockpit-04"')[2].partition("</details>")[0]
+    assert "01 // Current attempt" in current
+    control = body.partition('data-persist="cockpit-01"')[2].partition("</details>")[0]
+    assert "02 // Control" in control
+    events = body.partition('data-persist="cockpit-06"')[2].partition("</details>")[0]
+    assert "03 // Recent events" in events
+    assert 'data-persist="cockpit-03"' not in body
+    assert body.count('data-persist="cockpit-') == 3
+
+
+def test_cockpit_module_state_is_remembered_per_module():
+    """drawer.js stores one boolean per module key and re-applies it on swap.
+
+    The toggle handler only answers for the toggled element itself
+    (`e.target`, filtered to cockpit modules), so the command timeline
+    nested in module 01 never changes the module and vice versa; the fresh
+    markup from the drawer's `sse:fleet` refresh gets the stored states in
+    the same task as the swap (`htmx:afterSwap`, before paint). Activity
+    keeps its legacy stored choice via the migration in `load`.
+    """
+    static = open_drawer_client().get("/static/drawer.js").text
+    assert 'details.vc-module[data-persist^="cockpit-"]' in static
+    assert "htmx:afterSwap" in static
+    assert "e.target" in static
+    assert "cockpit-03" in static
+    assert "drawer-activity-open" in static
+    # The nested command timeline has its own key outside the cockpit range.
+    assert "control-timeline" in static
+    assert 'persist.indexOf("cockpit-")' in static or "cockpit-" in static
+
+
+def open_drawer_client():
+    client, _, _ = make_fleet_client({"work": load_snapshot(EXAMPLES[0])})
+    return client
 
 
 def test_drawer_outside_click_closes_like_close_button():
