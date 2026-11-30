@@ -623,7 +623,13 @@ def test_drawer_activity_disclosure_markup_is_unchanged():
     assert "▾" not in summary
     assert '<div class="activity-body" data-scroll-key="activity-body"' in body
     assert 'hx-get="/instances/work/activity"' in body
-    assert 'hx-trigger="load, sse:fleet"' in body
+    # The refresh pauses while the tab is hidden or the section is collapsed
+    # (issue #231): the SSE trigger carries the visibility/open filter.
+    assert (
+        'hx-trigger="load, sse:fleet[document.visibilityState === \'visible\' '
+        '&& (!this.closest(\'details\') || this.closest(\'details\').open)]"'
+        in body
+    )
 
 
 def test_drawer_outside_click_closes_like_close_button():

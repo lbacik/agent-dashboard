@@ -2231,6 +2231,10 @@ class DockerGateway:
         self._log_semaphore = asyncio.Semaphore(LOG_MAX_CONCURRENT)
         self._control_in_flight: set[str] = set()
         self._offline_locks: dict[str, asyncio.Lock] = {}
+        # One lock per container for Attempt Archive exports (issue #231):
+        # at most one ``attempts export`` exec runs per container at a time,
+        # so slow exports never pile up while a drawer stays open.
+        self._export_locks: dict[str, asyncio.Lock] = {}
         self._process_runner = (
             process_runner if process_runner is not None else AsyncSubprocessRunner()
         )
@@ -2250,6 +2254,21 @@ class DockerGateway:
         if existing is None:
             existing = asyncio.Lock()
             self._offline_locks[container_id] = existing
+        return existing
+
+    def export_lock(self, container_id: str) -> asyncio.Lock:
+        """One lock per container for Attempt Archive exports (issue #231).
+
+        Both export methods hold this across the exec, so at most one
+        ``attempts export`` runs per container at a time; different
+        containers never block each other. Gateway failures still
+        propagate; the lock always releases.
+        """
+        validate_container_id(container_id)
+        existing = self._export_locks.get(container_id)
+        if existing is None:
+            existing = asyncio.Lock()
+            self._export_locks[container_id] = existing
         return existing
 
     def argv(self) -> list[list[str]]:
@@ -2691,17 +2710,20 @@ class DockerGateway:
         client. The exit code is reported, never raised: the archive reader
         discards the output when a non-zero exit follows streaming output.
         A bad container ID, exec user, Attempt ID or path raises
-        :class:`ValueError` before anything is spawned.
+        :class:`ValueError` before anything is spawned. Holds the
+        per-container export lock (issue #231), so concurrent exports for
+        one container serialize instead of piling up inside it.
         """
         agentctl_argv = argv_contract_attempts_export(attempt_id, path)
         override = timeout if timeout is not None else self.contract_export_timeout
-        return await self.contract_exec(
-            container_id,
-            agentctl_argv,
-            exec_user=exec_user,
-            operation="attempts-export",
-            timeout=override,
-        )
+        async with self.export_lock(container_id):
+            return await self.contract_exec(
+                container_id,
+                agentctl_argv,
+                exec_user=exec_user,
+                operation="attempts-export",
+                timeout=override,
+            )
 
     async def contract_attempt_export_members(
         self,
@@ -2717,17 +2739,20 @@ class DockerGateway:
         Like :meth:`contract_attempt_export` (same bound, same reporting),
         for up to :data:`MAX_EXPORT_MEMBERS` members in one exec. A bad
         container ID, exec user, Attempt ID or path list raises
-        :class:`ValueError` before anything is spawned.
+        :class:`ValueError` before anything is spawned. Holds the
+        per-container export lock (issue #231), like the single-member
+        read, so concurrent exports for one container serialize.
         """
         agentctl_argv = argv_contract_attempts_export_members(attempt_id, paths)
         override = timeout if timeout is not None else self.contract_export_timeout
-        return await self.contract_exec(
-            container_id,
-            agentctl_argv,
-            exec_user=exec_user,
-            operation="attempts-export",
-            timeout=override,
-        )
+        async with self.export_lock(container_id):
+            return await self.contract_exec(
+                container_id,
+                agentctl_argv,
+                exec_user=exec_user,
+                operation="attempts-export",
+                timeout=override,
+            )
 
     def _claim_control(self, container_id: str) -> None:
         """Take the per-container control slot, or raise :class:`ControlBusyError`.

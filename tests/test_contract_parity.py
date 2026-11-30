@@ -656,8 +656,8 @@ def test_activity_falls_back_to_the_snapshot_when_the_archive_is_unreadable():
     assert "Tool calls unavailable" in body
     assert "model_running" in body
     assert "Last call" not in body
-    # One retry on a failed read, then the fallback.
-    assert len(gateway.contract_members_calls) == 2
+    # No retry on a failed read: one export, then the fallback.
+    assert len(gateway.contract_members_calls) == 1
 
 
 def test_archive_events_map_native_evidence_events_onto_legacy_rows():
@@ -927,17 +927,19 @@ def test_export_members_verify_against_the_manifest():
     assert "manifest size" in (result.error or "")
 
 
-def test_fetch_members_retries_a_torn_read_once():
+def test_fetch_members_never_retries_a_torn_read():
+    """A torn read is discarded, not retried: the widget keeps last good."""
     torn = _tar({"events.jsonl": b"one\ntwo\n"}, listed={"events.jsonl": b"one\n"})
-    good = _tar({"events.jsonl": b"one\ntwo\n"})
-    replies = [ControlExec(torn, b"", 0), ControlExec(good, b"", 0)]
+    calls = []
 
     async def fetch():
-        return replies.pop(0)
+        calls.append(1)
+        return ControlExec(torn, b"", 0)
 
     result = asyncio.run(fetch_members(fetch, ["events.jsonl"]))
-    assert result.ok
-    assert replies == []
+    assert not result.ok
+    assert "manifest size" in (result.error or "")
+    assert len(calls) == 1
 
 
 # --- Activity from 1.2 manifest action fields (both backends) ----------------
@@ -1104,7 +1106,10 @@ def test_activity_rechecks_a_1_2_show_without_action_entries_yet():
     )
     client.get(f"/instances/{name}/activity")
     # The actions appear: the next refresh reads them from a fresh show.
+    # The retained view is cleared first: an unchanged change signal would
+    # otherwise serve the cached events-path view without re-reading.
     gateway.set_contract_attempt_show(CONTRACT_CID, attempt_id, _pinned_show_exec())
+    client.app.state.contract_activity_cache.clear()
     body = client.get(f"/instances/{name}/activity").text
     assert len(gateway.contract_show_calls) == 2
     assert "<strong>Bash</strong> running" in body

@@ -11,6 +11,12 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 DEFAULT_POLL_INTERVAL = 5.0
 MIN_POLL_INTERVAL = 2.0
+#: Minimum time between Attempt Archive exports for one live Activity
+#: widget (issue #231). Separate from ``poll_interval``: the drawer keeps
+#: refreshing every poll cycle, but an active attempt re-exports at most
+#: once per this interval no matter how many tabs watch, and an idle
+#: attempt (unchanged change signal) exports nothing at all.
+DEFAULT_ACTIVITY_INTERVAL = 15.0
 DEFAULT_EXEC_TIMEOUT = 5.0
 DEFAULT_LOG_EXEC_TIMEOUT = 15.0
 DEFAULT_CONTROL_EXEC_TIMEOUT = 15.0
@@ -39,6 +45,7 @@ class Settings:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     poll_interval: float = DEFAULT_POLL_INTERVAL
+    activity_interval: float = DEFAULT_ACTIVITY_INTERVAL
     exec_timeout: float = DEFAULT_EXEC_TIMEOUT
     log_exec_timeout: float = DEFAULT_LOG_EXEC_TIMEOUT
     control_exec_timeout: float = DEFAULT_CONTROL_EXEC_TIMEOUT
@@ -213,6 +220,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--poll-interval", type=float, default=None, help="Discovery period in seconds."
     )
     parser.add_argument(
+        "--activity-interval",
+        type=float,
+        default=None,
+        help=(
+            "Minimum seconds between Attempt Archive exports for one live "
+            "Activity widget (default 15 s)."
+        ),
+    )
+    parser.add_argument(
         "--exec-timeout", type=float, default=None, help="Docker exec timeout in seconds."
     )
     parser.add_argument(
@@ -371,7 +387,17 @@ def load_settings(argv: list[str] | None = None) -> Settings:
         else _env("SEALED_ARCHIVE_CACHE_DIR")
     )
 
+    activity_interval = (
+        args.activity_interval
+        if args.activity_interval is not None
+        else float(_env("ACTIVITY_INTERVAL") or DEFAULT_ACTIVITY_INTERVAL)
+    )
+
     poll_interval = max(poll, MIN_POLL_INTERVAL)
+    if not activity_interval > 0:
+        raise ValueError(
+            f"activity interval must be positive: {activity_interval}"
+        )
     if not 1 <= port <= 65535:
         raise ValueError(f"port out of range: {port}")
     if exec_timeout <= 0:
@@ -476,6 +502,7 @@ def load_settings(argv: list[str] | None = None) -> Settings:
         host=host,
         port=port,
         poll_interval=poll_interval,
+        activity_interval=activity_interval,
         exec_timeout=exec_timeout,
         log_exec_timeout=log_exec_timeout,
         control_exec_timeout=control_exec_timeout,
