@@ -322,10 +322,14 @@ def _lone_call_is_ambiguous(actions: Sequence[TimelineAction], member: Any) -> b
     An unambiguous unmatched call may show as awaiting its result, but a
     duplicated ``call_id`` (more than one call entry, or a result entry that
     never paired) is never a running call. Members without a manifest entry
-    or ID carry no pairing signal and read as unambiguous. Never raises.
+    or ID carry no pairing signal and read as unambiguous; an entry whose
+    duplicated ``call_id`` was quarantined while parsing the manifest stays
+    ambiguous although it no longer carries the ID. Never raises.
     """
     try:
         entry = member.entry
+        if entry is not None and entry.call_id_ambiguous is True:
+            return True
         call_id = entry.call_id if entry is not None else ""
     except Exception:
         return False

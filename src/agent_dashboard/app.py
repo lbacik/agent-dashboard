@@ -97,6 +97,7 @@ from .contract_activity import (
 from .contract_attempt import (
     ARTIFACT_PREVIEW_CAP,
     artifact_render_kind,
+    contract_predates_action_fields,
     fetch_verified_artifact,
     format_artifact_json,
     parse_contract_attempt_export,
@@ -914,7 +915,10 @@ def create_app(
             # ``conversation``), so Now / Last call come from a fresh complete
             # ``attempts show`` manifest plus one multi-member export of the
             # selected previews (two execs). The remembered mode keeps 1.0/1.1
-            # attempts on today's events path without an extra show exec.
+            # attempts on today's events path without an extra show exec; it
+            # is remembered only when the reply's contract predates 1.2, so a
+            # 1.2 attempt with no action entries yet is checked again on the
+            # next refresh instead of staying on the heuristic path.
             manifest_actions: tuple | None = None
             if row.state == "running" and known_action_mode(name, attempt_id) is not False:
                 try:
@@ -933,7 +937,7 @@ def create_app(
                         if manifest_has_action_fields(show.manifest):
                             manifest_actions = build_id_actions(show.manifest)
                             remember_action_mode(name, attempt_id, True)
-                        else:
+                        elif contract_predates_action_fields(show.contract):
                             remember_action_mode(name, attempt_id, False)
             if manifest_actions is not None:
                 actions, _referenced = manifest_actions
@@ -3132,17 +3136,36 @@ def create_app(
             level_value = ""
         if event_value.lower() == "all":
             event_value = ""
-        names = event_names(events)
+        # The level, event and text filters are shared by both row kinds.
+        # An action row reads like the legacy page's tool rows: level INFO,
+        # and its artifact kinds (``tool_call``, ``tool_result``,
+        # ``model_output``) as event names, which the event select offers too.
+        action_kinds = {
+            member.kind
+            for action in actions
+            for member in (action.call, action.result, action.output)
+            if member is not None and member.kind
+        }
+        names = tuple(sorted(set(event_names(events)) | action_kinds))
         levels = level_options(events)
         filtered = filter_events(
             events, level=level_value, event=event_value, q=q_value
         )
         needle = q_value.strip().lower()
-        filtered_actions = actions
-        if needle:
-            filtered_actions = tuple(
-                action for action in actions if _action_matches(action, needle)
-            )
+
+        def _action_kept(action) -> bool:
+            """Whether one action row passes the active filters."""
+            if level_value and level_value.upper() != "INFO":
+                return False
+            if event_value and event_value not in {
+                member.kind
+                for member in (action.call, action.result, action.output)
+                if member is not None
+            }:
+                return False
+            return not needle or _action_matches(action, needle)
+
+        filtered_actions = tuple(action for action in actions if _action_kept(action))
         merged = merge_timeline(filtered, filtered_actions)
         page_rows, page_num, pages = paginate(
             merged, params.get("page", "1"), per_page=200
@@ -3181,7 +3204,7 @@ def create_app(
             level_option_values=levels,
             filtered_total=len(merged),
             total_events=len(events),
-            total_rows=len(merged),
+            total_rows=len(merge_timeline(events, actions)),
             unreadable=unreadable,
             has_filters=bool(level_value or event_value or q_value),
             attempt_url=base,

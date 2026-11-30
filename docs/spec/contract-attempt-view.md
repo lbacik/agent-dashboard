@@ -79,9 +79,13 @@ on demand; the container ID comes from the fleet row for `{name}`.
   under the row. Exact `call_id` pairs carry no `paired by order` note;
   heuristic fallback pairs do.
 - **Paging and filters.** The merged action+event rows page at 200 rows with
-  the shared level, event and text filters. The `q` filter also matches
-  action tool, path, conversation, origin and kind. The paging line reads
-  `page X/Y, N rows, M events`.
+  the shared level, event and text filters. An action row reads like the
+  legacy page's tool rows: level `INFO`, and its artifact kinds
+  (`tool_call`, `tool_result`, `model_output`) as event names, which the
+  event select offers alongside the Contract Event names. The `q` filter
+  also matches action tool, path, conversation, origin and kind. The hint
+  under active filters counts the matching rows against all rows. The
+  paging line reads `page X/Y, N rows, M events`.
 
 ## 5. Manifest panel
 
@@ -116,12 +120,17 @@ manifest, then one multi-member export for the selected previews (two
 execs). The latest dated action (source-order tie-break) decides Now: an
 unambiguous unmatched call reads as awaiting result, a paired call or a
 model output means no active call was observed (not necessarily idle), and
-an unmatched result or an ambiguous ID is never a running call. Last call
+an unmatched result or an ambiguous ID is never a running call (a
+duplicated `call_id` quarantined while parsing the manifest stays
+ambiguous). Last call
 is the latest dated complete uniquely paired call by call time; with no
 dated pair the latest complete pair in source order wins with a time-unknown
 note. No actions means no activity observed. The 1.0/1.1 path keeps the
 native-then-transcript behavior with `paired by order` only on heuristic
-pairs.
+pairs. A running attempt whose show reply declares a contract older than
+1.2 is remembered as 1.0/1.1 and later refreshes skip the show exec; a
+manifest without action entries under a 1.2 (or unknown) contract is
+checked again on every refresh, never pinned to the heuristic path.
 
 ## 8. Testing approach
 

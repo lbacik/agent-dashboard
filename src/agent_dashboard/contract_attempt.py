@@ -25,6 +25,7 @@ parse are skipped and counted as unreadable.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import io
 import json
@@ -142,6 +143,10 @@ class ContractManifestEntry:
     origin: str | None = None
     conversation: str | None = None
     index: int = 0
+    #: The entry's ``call_id`` was quarantined because several entries of
+    #: its kind shared it: the action renders on its own and never reads as
+    #: a running call.
+    call_id_ambiguous: bool = False
 
 
 #: Preview bound for one artifact member: previews stop reading after this
@@ -165,11 +170,12 @@ LINK_FIELD_NAMES = ("at", "call_id", "tool", "origin", "conversation")
 
 def sanitize_manifest_links(
     manifest: Any, *, sealed: bool = False
-) -> tuple[list[Any], tuple[str, ...]]:
+) -> tuple[list[Any], tuple[str, ...], frozenset[int]]:
     """Quarantine malformed optional action metadata, keeping core fields.
 
-    Returns ``(sanitized, warnings)``: a deep copy of the manifest list with
-    the offending link fields removed, plus one warning per quarantine. The
+    Returns ``(sanitized, warnings, ambiguous)``: a deep copy of the manifest
+    list with the offending link fields removed, one warning per quarantine,
+    and the positions whose ``call_id`` was dropped as a duplicate. The
     rules mirror the pinned library's cross-entry checks (a ``call_id`` used
     twice in one kind, a Sealed ``tool_result`` without its ``tool_call``):
     every entry sharing a duplicated ID loses its ``call_id``, and a Sealed
@@ -182,10 +188,11 @@ def sanitize_manifest_links(
     try:
         entries = copy.deepcopy(manifest)
     except Exception:
-        return [], ()
+        return [], (), frozenset()
     if not isinstance(entries, list):
-        return [], ()
+        return [], (), frozenset()
     warnings: list[str] = []
+    ambiguous: set[int] = set()
     # Per-entry link fields: drop only the fields the library names.
     for position, entry in enumerate(entries):
         if not isinstance(entry, dict):
@@ -228,6 +235,7 @@ def sanitize_manifest_links(
             for position in positions:
                 assert isinstance(entries[position], dict)
                 entries[position].pop("call_id", None)
+                ambiguous.add(position)
             warnings.append(
                 f"call_id {call_id!r} quarantined: it names several {kind} "
                 "entries, so each renders separately."
@@ -256,7 +264,7 @@ def sanitize_manifest_links(
                     f"call_id {call_id!r} quarantined: its tool_result has no "
                     "tool_call in this Sealed archive, so it renders separately."
                 )
-    return entries, tuple(warnings)
+    return entries, tuple(warnings), frozenset(ambiguous)
 
 
 @dataclass(frozen=True)
@@ -270,6 +278,8 @@ class ContractAttemptShow:
     manifest: tuple[ContractManifestEntry, ...] = ()
     still_changing: bool = False
     manifest_warnings: tuple[str, ...] = ()
+    #: The reply envelope's ``contract`` version (e.g. ``"1.2"``), or None.
+    contract: str | None = None
 
 
 def format_manifest_size(size: int) -> str:
@@ -400,6 +410,7 @@ def parse_contract_attempts_show(
         return ContractAttemptShow(ok=False, error="Attempt not recognised")
     problems = documents.validate_attempts_show(result)
     manifest_warnings: tuple[str, ...] = ()
+    ambiguous_positions: frozenset[int] = frozenset()
     if problems != []:
         # A failure confined to optional action metadata quarantines just
         # those fields (with warnings) instead of rejecting the manifest;
@@ -410,7 +421,7 @@ def parse_contract_attempts_show(
             sealed_hint = result.get("attempt", {}).get("sealed") is True
         except AttributeError:
             sealed_hint = False
-        sanitized, manifest_warnings = sanitize_manifest_links(
+        sanitized, manifest_warnings, ambiguous_positions = sanitize_manifest_links(
             result.get("manifest"), sealed=sealed_hint
         )
         resanitized = (
@@ -423,6 +434,7 @@ def parse_contract_attempts_show(
             problems = []
         else:
             manifest_warnings = ()
+            ambiguous_positions = frozenset()
     if problems != []:
         if "manifest" in " ".join(problems).lower():
             return ContractAttemptShow(
@@ -441,6 +453,8 @@ def parse_contract_attempts_show(
             return ContractAttemptShow(
                 ok=False, error="Attempt manifest not recognised"
             )
+        if position in ambiguous_positions:
+            parsed = dataclasses.replace(parsed, call_id_ambiguous=True)
         manifest.append(parsed)
     if not any(
         entry.kind == EVENTS_KIND and entry.path == "events.jsonl"
@@ -453,7 +467,27 @@ def parse_contract_attempts_show(
         manifest=tuple(manifest),
         still_changing=not summary.sealed,
         manifest_warnings=manifest_warnings,
+        contract=(
+            payload.get("contract")
+            if isinstance(payload.get("contract"), str)
+            else None
+        ),
     )
+
+
+def contract_predates_action_fields(contract: Any) -> bool:
+    """Whether a reply's contract version is a 1.x older than 1.2.
+
+    Only such a reply can never carry the 1.2 action link fields. An
+    unknown, malformed or newer version returns False, so the caller keeps
+    checking for the fields. Never raises.
+    """
+    if not isinstance(contract, str):
+        return False
+    major, _, minor = contract.strip().partition(".")
+    if major != "1" or not minor.isdigit():
+        return False
+    return int(minor) < 2
 
 
 @dataclass(frozen=True)

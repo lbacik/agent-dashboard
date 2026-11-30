@@ -1091,9 +1091,70 @@ def test_id_timeline_filters_match_actions_and_page_together():
     client, _ = _pinned_page()
     body = client.get("/instances/web-1/attempt/%2343%2F1?q=grep").text
     assert "Grep" in body
-    assert "7 rows" not in body
+    assert "page 1/1, 7 rows" not in body
     # The filter select still lists every observed name; only rows narrow.
     assert "<td>claim_opened</td>" not in body
+
+
+def test_id_timeline_level_and_event_filters_apply_to_action_rows():
+    client, _ = _pinned_page()
+    base = "/instances/web-1/attempt/%2343%2F1"
+    # Action rows read as INFO rows named by their artifact kinds.
+    body = client.get(f"{base}?event=tool_call").text
+    assert body.count(">open call<") == 3
+    assert "<td>claim_opened</td>" not in body
+    assert "page 1/1, 3 rows, 2 events" in body
+    assert "Showing 3 of 7 rows matching the current filters." in body
+    # The event select offers the action kinds next to the event names.
+    assert 'value="model_output"' in body
+    # No action is a warning, and the events here are info too.
+    body = client.get(f"{base}?level=warning").text
+    assert ">open call<" not in body
+    assert "Showing 0 of 7 rows matching the current filters." in body
+    body = client.get(f"{base}?level=info").text
+    assert body.count(">open call<") == 3
+    assert "Showing 7 of 7 rows matching the current filters." in body
+
+
+def test_duplicated_call_id_is_marked_ambiguous_after_quarantine():
+    payload = json.loads(_pinned_tool_calls_stdout())
+    manifest = payload["result"]["manifest"]
+    duplicate = dict(next(e for e in manifest if e.get("call_id") == "toolu_03"))
+    duplicate.update(
+        at="2026-11-21T09:04:00Z",
+        path="artifacts/0008_tool_call.json",
+        sha256="d2" + "0" * 62,
+    )
+    manifest.append(duplicate)
+    show = parse_contract_attempts_show(
+        json.dumps(payload).encode(), 0, attempt_id="#43/1"
+    )
+    assert show.ok
+    assert any("toolu_03" in warning for warning in show.manifest_warnings)
+    calls = [
+        e
+        for e in show.manifest
+        if e.path.endswith(("0007_tool_call.json", "0008_tool_call.json"))
+    ]
+    assert [(e.call_id, e.call_id_ambiguous) for e in calls] == [
+        (None, True),
+        (None, True),
+    ]
+    from agent_dashboard.contract_activity import find_manifest_activity
+
+    actions, _ = build_id_actions(show.manifest)
+    activity = find_manifest_activity(actions)
+    assert activity.state == "model"
+    assert activity.current == ()
+
+
+def test_contract_predates_action_fields_only_for_1x_below_1_2():
+    from agent_dashboard.contract_attempt import contract_predates_action_fields
+
+    assert contract_predates_action_fields("1.0")
+    assert contract_predates_action_fields("1.1")
+    for value in ("1.2", "1.10", "2.0", "", "x", None, 1.1):
+        assert not contract_predates_action_fields(value)
 
 
 # --- action model units ----------------------------------------------------

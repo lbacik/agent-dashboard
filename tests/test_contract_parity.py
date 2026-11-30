@@ -1050,6 +1050,70 @@ def test_activity_remembers_fallback_archives_without_action_fields():
     assert ("events.jsonl",) in [call[3] for call in gateway.contract_members_calls]
 
 
+def _show_without_actions(contract: str) -> ControlExec:
+    """The pinned show reduced to its events entry, under ``contract``."""
+    payload = json.loads(_pinned_show_exec().stdout)
+    payload["contract"] = contract
+    payload["result"]["manifest"] = [
+        entry
+        for entry in payload["result"]["manifest"]
+        if entry["kind"] not in ("tool_call", "tool_result", "model_output")
+    ]
+    return ControlExec(stdout=json.dumps(payload).encode(), stderr=b"", returncode=0)
+
+
+def test_activity_remembers_a_1_0_show_and_skips_the_next_show():
+    client, gateway, name, attempt_id = _client_with_pinned_archive(
+        backend="simple-coding-agent"
+    )
+    gateway.set_contract_attempt_show(
+        CONTRACT_CID, attempt_id, _show_without_actions("1.0")
+    )
+    client.get(f"/instances/{name}/activity")
+    client.get(f"/instances/{name}/activity")
+    assert len(gateway.contract_show_calls) == 1
+
+
+def test_activity_rechecks_a_1_2_show_without_action_entries_yet():
+    """An early 1.2 refresh with no actions never pins the heuristic path."""
+    client, gateway, name, attempt_id = _client_with_pinned_archive(
+        backend="simple-coding-agent"
+    )
+    gateway.set_contract_attempt_show(
+        CONTRACT_CID, attempt_id, _show_without_actions("1.2")
+    )
+    client.get(f"/instances/{name}/activity")
+    # The actions appear: the next refresh reads them from a fresh show.
+    gateway.set_contract_attempt_show(CONTRACT_CID, attempt_id, _pinned_show_exec())
+    body = client.get(f"/instances/{name}/activity").text
+    assert len(gateway.contract_show_calls) == 2
+    assert "<strong>Bash</strong> running" in body
+    assert "paired by order" not in body
+
+
+def test_activity_never_runs_a_duplicated_call_id_from_the_manifest():
+    client, gateway, name, attempt_id = _client_with_pinned_archive(
+        backend="coding-agent"
+    )
+    payload = json.loads(_pinned_show_exec().stdout)
+    manifest = payload["result"]["manifest"]
+    duplicate = dict(next(e for e in manifest if e.get("call_id") == "toolu_03"))
+    duplicate.update(
+        at="2026-11-21T09:04:00Z",
+        path="artifacts/0008_tool_call.json",
+        sha256="d2" + "0" * 62,
+    )
+    manifest.append(duplicate)
+    gateway.set_contract_attempt_show(
+        CONTRACT_CID,
+        attempt_id,
+        ControlExec(stdout=json.dumps(payload).encode(), stderr=b"", returncode=0),
+    )
+    body = client.get(f"/instances/{name}/activity").text
+    assert "activity-now-tool" not in body
+    assert "running" not in body
+
+
 # --- find_manifest_activity units -------------------------------------------
 
 
