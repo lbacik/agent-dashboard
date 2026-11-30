@@ -41,6 +41,20 @@ from .auth import (
 )
 from .breadcrumbs import contract_attempt_trail, history_trail
 from .charts import SHAPE_GLYPHS
+from .cockpit_summaries import (
+    LOADING_TEXT,
+    NO_ATTEMPT_TEXT,
+    contract_activity_summary,
+    contract_current_summary,
+    contract_events_summary,
+    contract_identity_summary,
+    legacy_activity_summary,
+    legacy_current_summary,
+    legacy_events_summary,
+    legacy_identity_summary,
+    stats_summary,
+    unsupported_schema_summary,
+)
 from .config import Settings
 from .contract_actions import (
     TIMELINE_PAGE_SIZE,
@@ -85,21 +99,6 @@ from .contract_history import (
     counts_by_label,
     is_instance_running_rejection,
     known_attempt_ids,
-)
-from .cockpit_summaries import (
-    LOADING_TEXT,
-    NO_ATTEMPT_TEXT,
-    ActivitySummary,
-    contract_activity_summary,
-    contract_current_summary,
-    contract_events_summary,
-    contract_identity_summary,
-    legacy_activity_summary,
-    legacy_current_summary,
-    legacy_events_summary,
-    legacy_identity_summary,
-    stats_summary,
-    unsupported_schema_summary,
 )
 from .control import compute_control_mode, control_slug
 from .control_routes import control_module_summary_for, register_control_routes
@@ -163,7 +162,9 @@ def _drawer_summaries(request, row) -> dict:
     variant reports the schema version on its three modules.
     """
     loading = {"loading_text": LOADING_TEXT, "no_attempt_text": NO_ATTEMPT_TEXT}
-    if row is None or getattr(row, "drawer", None) is None and getattr(row, "contract", None) is None:
+    no_drawer = getattr(row, "drawer", None) is None
+    no_contract = getattr(row, "contract", None) is None
+    if row is None or (no_drawer and no_contract):
         return loading
     detail = getattr(row, "drawer", None)
     unsupported = getattr(detail, "unsupported_schema", None)
@@ -900,7 +901,7 @@ def create_app(
         contract = row.contract
         current = contract.current if contract is not None else None
         if current is None:
-            return contract_page(None, error="No attempt in progress.")
+            return contract_page(None, error=None)
         age_text: str | None = None
         seen = parse_ts(current.last_activity_at)
         if seen is not None:

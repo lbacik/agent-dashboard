@@ -36,8 +36,9 @@ Per-module contracts (also in DESIGN.md, Instance cockpit):
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 #: Initial text of the asynchronously loaded bar slots (control, activity,
 #: statistics): the body/commands or stats response replaces it out of band.
@@ -140,7 +141,9 @@ def identity_summary(
         bits.append("last none")
     elif last_state == "present":
         outcome = _known(last_outcome) or "unknown"
-        issue = last_issue if isinstance(last_issue, int) and not isinstance(last_issue, bool) else None
+        raw_issue = last_issue
+        is_issue = isinstance(raw_issue, int) and not isinstance(raw_issue, bool)
+        issue = raw_issue if is_issue else None
         if issue is not None:
             bits.append(f"last #{issue} {outcome}")
         elif _known(last_outcome) is not None:
@@ -244,7 +247,8 @@ def legacy_activity_summary(
         label = step_label.strip()
         return ActivitySummary(lead=label or None, rest=rest, text=f"{label} {rest}".strip())
     if state == "model":
-        text = f"model working · {since_elapsed.strip()}" if since_elapsed.strip() else "model working"
+        age = since_elapsed.strip()
+        text = f"model working · {age}" if age else "model working"
         last_call = getattr(activity, "last_call", None)
         tool = getattr(getattr(last_call, "evidence", None), "tool", None)
         if tool:
@@ -260,10 +264,10 @@ def contract_activity_summary(
     last_activity_age: str | None = None,
 ) -> ActivitySummary:
     """The 03 bar summary from a contract current attempt (or its absence)."""
-    if current is None:
-        return ActivitySummary(text=NO_ATTEMPT_TEXT)
     if error:
         return ActivitySummary(text="unavailable")
+    if current is None:
+        return ActivitySummary(text=NO_ATTEMPT_TEXT)
     phase = getattr(current, "native_phase", None)
     lead = str(phase) if isinstance(phase, str) and phase else None
     age = last_activity_age.strip() if isinstance(last_activity_age, str) else ""
@@ -370,7 +374,8 @@ def stats_summary(
     """
     if isinstance(error, str) and error.strip():
         return f"unavailable: {error.strip()}"
-    label = range_label.strip() if isinstance(range_label, str) and range_label.strip() else "unknown range"
+    raw_label = range_label.strip() if isinstance(range_label, str) else ""
+    label = raw_label if raw_label else "unknown range"
     noun = "attempt" if shown == 1 else "attempts"
     bits = [f"{label} · {shown} {noun}"]
     for name, count in counts:

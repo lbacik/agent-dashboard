@@ -184,6 +184,67 @@ intact.
   the history column sits directly under the control column on the left
   (rows `auto 1fr`, so 05 starts right under 02); below 1050px the
   cockpit is one column in module order 01 to 06.
+- **Cockpit bar summaries**: every numbered module bar carries a live
+  one-line summary next to its title (shared `.vc-module-sum` style:
+  muted, single line, ellipsised when it does not fit; Activity's
+  `activity-sum` is the same style under its old name). The summary shows
+  **only while its module is collapsed** — a CSS-only rule hides it in an
+  open module (`details.vc-module[open] > summary.vc-module-bar
+  .vc-module-sum { display: none }`, no JS). This intentionally changes
+  Activity's old always-visible behaviour: an open cockpit repeats nothing
+  its bodies already show, and a collapsed cockpit still shows what
+  matters. Hidden spans keep updating while hidden (Activity excepted —
+  see below), so expanding shows fresh text; a live update never opens
+  or closes a module. Text comes
+  from framework-free view models (`cockpit_summaries`), never from
+  templates, so the legacy and contract paths render the same summary for
+  the same state. Unknown, stale, unavailable and genuinely-empty states
+  are spelled out in words (never colour-only, never an old value shown
+  as current); async slots read `loading` until their first response.
+  - 01 Control console: `Controls unavailable: <reason>` when unavailable,
+    else the commands timeline wording (`0 commands` when empty, e.g. `3
+    commands · latest #12 Stop (acknowledged)`), with `stale` appended
+    when the telemetry marks it so.
+  - 02 Identity & last attempt: `needs operator · ` first when set, then
+    `<instance-state> · <intake> · last #<issue> <outcome>`; `last none`
+    only when known absent, `unknown` for missing parts, `(stale)` on
+    stale parts.
+  - 03 Activity: the in-progress wording (`Bash running 12s`, `model
+    working · 40s · last: Read`) with the `unavailable` fallback; known
+    idle reads `no attempt in progress`.
+  - 04 Current attempt: `#<issue> · budget <pct> · ctx <pct>` with `soft
+    crossed`, `hot`, `estimated`, `stale` in words where applicable;
+    `unknown` for unknown inputs, `none` only for a known-absent attempt.
+  - 05 Attempt statistics: `<range> · <N> attempts` plus nonzero outcome
+    counts in the body's stable order/labels, with `unreadable`/`capped
+    at <cap>` qualifications; `0 attempts` is valid only for a
+    successfully-read empty range, otherwise `unavailable: <reason>`.
+  - 06 Recent events: `<HH:MM> <level> <name> #<issue>` for the newest
+    displayed event (`#<issue>` only when the event names one — the
+    legacy path's events carry no issue number, so its summary never
+    shows one); missing fields read `unknown`, a known-empty list
+    reads `no recent events`, stale appends `stale`.
+  - Unsupported-schema variant: every module (01 Current attempt, 02
+    Control, 03 Recent events) reads `unavailable: unsupported schema
+    v<N>`.
+  - Ids follow `<module-id>-sum` per instance (`control-<slug>-sum`,
+    `identity-<slug>-sum`, `activity-<slug>-sum`, `current-<slug>-sum`,
+    `stats-<slug>-sum`, `events-<slug>-sum`); the slug is the
+    percent-encoded instance name, so two instances never share an id.
+    Identity/current-attempt/events render server-side with the drawer's
+    `sse:fleet` refresh; control travels out of band from the
+    body/commands responses; statistics travel out of band from the
+    `/stats` response (the drawer bar carries `hx-preserve`, the OOB node
+    does not, so htmx never mistakes the swap for a preserved node);
+    Activity travels out of band from the `/activity` refresh. No extra
+    polling and no new container exec calls; scroll follows the shared
+    scroll keeper (a refresh never moves a set scroll position except for
+    the documented browser clamp when content shrinks). One deliberate
+    exception: the Activity widget only refreshes while its module is
+    open and the tab is visible (the long-standing guard that keeps a
+    hidden widget from running Attempt-log execs), so a collapsed
+    Activity's summary holds its last value instead of polling — opening
+    the module resumes live updates.
 - **Activity Now pane**: its left edge and pulse name what is running —
   accent for a tool call, purple for the model (only inside a model
   execution window: after `model_execution_started`, before
