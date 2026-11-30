@@ -365,9 +365,10 @@ def _row_commands(row) -> tuple:
 
 def _row_commands_summary(row, commands: tuple) -> str:
     """The collapsed commands text for one fleet row (either path)."""
-    if getattr(row, "path", "legacy") == "contract":
-        return contract_timeline_summary(commands)
-    return timeline_summary(commands)
+    # The legacy telemetry timeline retired with the legacy data path
+    # (ADR 0018): every live row is a contract row, and a row without one
+    # reads an empty timeline ("0 commands").
+    return contract_timeline_summary(commands)
 
 
 def control_module_summary_for(row, request) -> str:

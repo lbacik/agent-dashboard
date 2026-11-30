@@ -102,7 +102,6 @@ from .contract_history import (
 )
 from .control import compute_control_mode, control_slug
 from .control_routes import control_module_summary_for, register_control_routes
-from .cost_summary import summarize_cost
 from .fleet import FleetState, poll_forever
 from .gateway import ControlTimeoutError, DockerGateway, GatewayError
 from .history import format_cost
