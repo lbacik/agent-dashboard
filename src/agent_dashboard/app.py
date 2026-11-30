@@ -59,7 +59,6 @@ from .contract_activity import (
     read_transcript,
     remember_action_mode,
 )
-from .contract_activity_cache import ContractActivityCache, activity_signal
 from .contract_attempt import (
     ARTIFACT_PREVIEW_CAP,
     artifact_render_kind,
