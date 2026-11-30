@@ -9,6 +9,7 @@ Vocabulary: Managed instance, Reach.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import time
 
 from test_overview import make_overview_client, two_instance_pages
 
@@ -17,9 +18,6 @@ from agent_dashboard.range_stats import COOKIE_NAME, FLEET_COOKIE_NAME
 
 
 def two_instances():
-    now = None
-    import time
-
     now = time.time()
     client, _, gateway, now = make_overview_client(two_instance_pages(now), now=now)
     return client, gateway, now

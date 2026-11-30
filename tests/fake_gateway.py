@@ -1,11 +1,10 @@
 """Shared fake Docker gateway for tests.
 
-Discovery returns scripted rows (or raises a scripted error). Telemetry
-returns recorded stdout/exit pairs per container ID, mirroring the real
-``DockerGateway.telemetry`` return type. The default script is an old agent
-whose ``agentctl`` rejects the ``telemetry`` subcommand (exit 2, empty
-stdout), which classifies as "telemetry not supported by this agent
-version".
+Discovery returns scripted rows (or raises a scripted error). Contract
+reads return recorded stdout/exit pairs per container ID, mirroring the
+real ``DockerGateway`` return types. There is no legacy surface: no
+telemetry v1, no in-container log readers, no ``docker cp`` tree copies,
+no legacy Control actions.
 """
 
 from __future__ import annotations
@@ -18,24 +17,19 @@ import tarfile
 
 from agent_dashboard.gateway import (
     AGENT_USER,
-    EVIDENCE_PREVIEW_CAP,
     ControlBusyError,
     ControlExec,
     ControlTimeoutError,
-    FileResult,
     GatewayError,
     ManagedInstance,
     OfflineInspect,
     TelemetryExec,
-    TelemetryTimeoutError,
-    argv_command_status,
     argv_contract_attempts_export,
     argv_contract_attempts_export_members,
     argv_contract_attempts_show,
     argv_contract_command,
     argv_contract_exec,
     argv_contract_mutation,
-    argv_control,
     argv_offline_attempts_export,
     argv_offline_attempts_list,
     argv_offline_attempts_show,
@@ -43,22 +37,6 @@ from agent_dashboard.gateway import (
 )
 
 DEFAULT_SCRIPT = TelemetryExec(stdout=b"", returncode=2)
-
-
-def make_logs_tree(entries: dict[str, bytes]) -> bytes:
-    """Build a ``docker cp /data/logs`` tar: names like ``logs/98/<started>/attempt.json``."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        for name, data in entries.items():
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return buf.getvalue()
-
-
-def make_run_tree(entries: dict[str, bytes]) -> bytes:
-    """Build a ``docker cp`` run-directory tar: names like ``<started>/attempt.json``."""
-    return make_logs_tree(entries)
 
 
 class FakeGateway:
@@ -105,67 +83,20 @@ class FakeGateway:
         # (container ID, Attempt ID) -> {member path: bytes}.
         self._contract_archives: dict[tuple[str, str], dict[str, bytes]] = {}
         self.contract_members_calls: list[tuple[str, str, str, tuple[str, ...]]] = []
-        self._histories: dict[str, TelemetryExec | Exception] = {}
-        self._events: dict[str, TelemetryExec | Exception] = {}
-        self._logs: dict[str, TelemetryExec | Exception] = {}
-        self._tails: dict[str, TelemetryExec | Exception] = {}
-        self._run_files: dict[tuple[str, str, str], list[str] | Exception] = {}
-        self._files: dict[tuple[str, str, str, str], FileResult | Exception] = {}
-        self._logs_trees: dict[str, bytes | Exception] = {}
-        self._run_trees: dict[tuple[str, str, str], bytes | Exception] = {}
-        self.delay = 0.0
-        self.history_delay = 0.0
-        self.history_delays: dict[str, float] = {}
-        self._control_scripts: dict[str, ControlExec | Exception] = {}
-        self._status_scripts: dict[str, ControlExec | Exception] = {}
         self._control_active: set[str] = set()
         self._control_held: set[str] = set()
         self.control_delay = 0.0
         self.control_delays: dict[str, float] = {}
         self.list_calls = 0
-        self.telemetry_calls: list[str] = []
         self.contract_calls: list[tuple[str, str]] = []
-        self.history_calls: list[str] = []
-        self.events_calls: list[tuple[str, str, str]] = []
-        self.log_calls: list[tuple[str, str, str]] = []
-        self.tail_calls: list[tuple[str, str, str]] = []
-        self.run_files_calls: list[tuple[str, str, str]] = []
-        self.control_calls: list[dict] = []
-        self.command_status_calls: list[tuple[str, str]] = []
-        self.control_argvs: list[list[str]] = []
         self._contract_scripts: dict[str, ControlExec | Exception] = {}
         self._contract_command_scripts: dict[str, ControlExec | Exception] = {}
         self.contract_mutation_calls: list[dict] = []
         self.contract_command_calls: list[dict] = []
         self.contract_argvs: list[list[str]] = []
-        self.file_calls: list[tuple[str, str, str, str]] = []
-        self.logs_tree_calls: list[str] = []
-        self.run_tree_calls: list[tuple[str, str, str]] = []
-        self.in_flight = 0
-        self.peak_in_flight = 0
-        self.per_id_in_flight: dict[str, int] = {}
-        self.peak_per_id: dict[str, int] = {}
 
     def set_rows(self, rows: list[ManagedInstance]) -> None:
         self._rows = list(rows)
-
-    def set_script(self, container_id: str, stdout: bytes, returncode: int) -> None:
-        self._scripts[container_id] = TelemetryExec(stdout=stdout, returncode=returncode)
-
-    def set_snapshot(self, container_id: str, snapshot: dict) -> None:
-        self.set_script(container_id, json.dumps(snapshot).encode(), 0)
-
-    def set_error_code(self, container_id: str, code: str, message: str) -> None:
-        self.set_script(
-            container_id,
-            json.dumps({"ok": False, "error": {"code": code, "message": message}}).encode(),
-            1,
-        )
-
-    def set_timeout(
-        self, container_id: str, message: str = "docker exec timed out after 5 s"
-    ) -> None:
-        self._scripts[container_id] = TelemetryTimeoutError(message)
 
     def set_contract_status(
         self, container_id: str, stdout: bytes, returncode: int = 0
@@ -477,108 +408,11 @@ class FakeGateway:
         for cursor, scripted in pages.items():
             self._contract_attempts_pages[(container_id, cursor)] = scripted
 
-    def set_history(
-        self, container_id: str, payload: dict, returncode: int = 0
-    ) -> None:
-        self._histories[container_id] = TelemetryExec(
-            stdout=json.dumps(payload).encode(), returncode=returncode
-        )
-
-    def set_history_error(self, container_id: str, error: Exception) -> None:
-        self._histories[container_id] = error
-
-    def set_events(
-        self, container_id: str, payload: dict, returncode: int = 0
-    ) -> None:
-        self._events[container_id] = TelemetryExec(
-            stdout=json.dumps(payload).encode(), returncode=returncode
-        )
-
-    def set_events_error(self, container_id: str, error: Exception) -> None:
-        self._events[container_id] = error
-
-    def set_log(
-        self, container_id: str, payload: dict, returncode: int = 0
-    ) -> None:
-        self._logs[container_id] = TelemetryExec(
-            stdout=json.dumps(payload).encode(), returncode=returncode
-        )
-
-    def set_log_error(self, container_id: str, error: Exception) -> None:
-        self._logs[container_id] = error
-
-    def set_tail(
-        self, container_id: str, payload: dict, returncode: int = 0
-    ) -> None:
-        self._tails[container_id] = TelemetryExec(
-            stdout=json.dumps(payload).encode(), returncode=returncode
-        )
-
-    def set_tail_error(self, container_id: str, error: Exception) -> None:
-        self._tails[container_id] = error
-
     async def list_instances(self) -> list[ManagedInstance]:
         self.list_calls += 1
         if self._error is not None:
             raise self._error
         return list(self._rows)
-
-    async def telemetry(self, container_id: str) -> TelemetryExec:
-        self.telemetry_calls.append(container_id)
-        self.in_flight += 1
-        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
-        current = self.per_id_in_flight.get(container_id, 0) + 1
-        self.per_id_in_flight[container_id] = current
-        self.peak_per_id[container_id] = max(self.peak_per_id.get(container_id, 0), current)
-        try:
-            if self.delay:
-                await asyncio.sleep(self.delay)
-            scripted = self._scripts.get(container_id, DEFAULT_SCRIPT)
-            if isinstance(scripted, Exception):
-                raise scripted
-            return scripted
-        finally:
-            self.in_flight -= 1
-            self.per_id_in_flight[container_id] -= 1
-
-    def set_control(
-        self, container_id: str, stdout: bytes, stderr: bytes = b"", returncode: int = 0
-    ) -> None:
-        """Script one control exec reply: reported, never raised."""
-        self._control_scripts[container_id] = ControlExec(
-            stdout=stdout, stderr=stderr, returncode=returncode
-        )
-
-    def set_control_error(self, container_id: str, error: Exception) -> None:
-        """Script one control exec error (busy, timeout, ...)."""
-        self._control_scripts[container_id] = error
-
-    def set_control_busy(self, container_id: str) -> None:
-        """Script a busy control slot: the next control call raises at once."""
-        self.set_control_error(
-            container_id,
-            ControlBusyError(
-                f"another control exec for container {container_id} is already in flight"
-            ),
-        )
-
-    def set_control_timeout(
-        self, container_id: str, message: str = "docker exec timed out after 15 s"
-    ) -> None:
-        """Script a control timeout: the next control call raises."""
-        self.set_control_error(container_id, ControlTimeoutError(message))
-
-    def set_command_status(
-        self, container_id: str, stdout: bytes, stderr: bytes = b"", returncode: int = 0
-    ) -> None:
-        """Script one ``agentctl command <id>`` reply: reported, never raised."""
-        self._status_scripts[container_id] = ControlExec(
-            stdout=stdout, stderr=stderr, returncode=returncode
-        )
-
-    def set_command_status_error(self, container_id: str, error: Exception) -> None:
-        """Script one command-status error (busy, timeout, ...)."""
-        self._status_scripts[container_id] = error
 
     def hold_control(self, container_id: str) -> None:
         """Pin a container as control-in-flight (collector skip tests).
@@ -593,7 +427,7 @@ class FakeGateway:
         self._control_held.discard(container_id)
 
     def control_in_flight(self, container_id: str) -> bool:
-        """True while a scripted control or command-status exec runs or is held."""
+        """True while a scripted contract exec runs or is held."""
         return container_id in self._control_active or container_id in self._control_held
 
     async def _run_scripted_control(
@@ -617,53 +451,6 @@ class FakeGateway:
             return scripted
         finally:
             self._control_active.discard(container_id)
-
-    async def control(
-        self,
-        container_id: str,
-        action: str,
-        *,
-        request_id: str,
-        n: int | str | None = None,
-        issue: int | str | None = None,
-        expect_repo: str | None = None,
-    ) -> ControlExec:
-        """One scripted Control action exec, validated like the real gateway."""
-        argv = argv_control(
-            container_id,
-            action,
-            request_id=request_id,
-            n=n,
-            issue=issue,
-            expect_repo=expect_repo,
-        )
-        if self.control_in_flight(container_id):
-            raise ControlBusyError(
-                f"another control exec for container {container_id} is already in flight"
-            )
-        self.control_argvs.append(argv)
-        self.control_calls.append(
-            {
-                "container_id": container_id,
-                "action": action,
-                "request_id": request_id,
-                "n": n,
-                "issue": issue,
-                "expect_repo": expect_repo,
-            }
-        )
-        return await self._run_scripted_control(container_id, self._control_scripts)
-
-    async def command_status(self, container_id: str, request_id: str) -> ControlExec:
-        """One scripted ``agentctl command <id>`` exec, validated like the real one."""
-        argv = argv_command_status(container_id, request_id)
-        if self.control_in_flight(container_id):
-            raise ControlBusyError(
-                f"another control exec for container {container_id} is already in flight"
-            )
-        self.control_argvs.append(argv)
-        self.command_status_calls.append((container_id, request_id))
-        return await self._run_scripted_control(container_id, self._status_scripts)
 
     def set_contract_mutation(
         self, container_id: str, stdout: bytes, stderr: bytes = b"", returncode: int = 0

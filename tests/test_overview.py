@@ -104,12 +104,13 @@ def two_instance_pages(now):
     return {
         "abcalpha": {
             None: _envelope(
-            [
-                _attempt("#1/1", 1, _iso(1, now), _iso(1, now), label="Delivered"),
-                _attempt("#2/1", 2, _iso(2, now), _iso(2, now), label="No Changes"),
-                _attempt("#3/1", 3, _iso(40, now), _iso(40, now), label="Delivered"),
-            ]
-        ),
+                [
+                    _attempt("#1/1", 1, _iso(1, now), _iso(1, now), label="Delivered"),
+                    _attempt("#2/1", 2, _iso(2, now), _iso(2, now), label="No Changes"),
+                    _attempt("#3/1", 3, _iso(40, now), _iso(40, now), label="Delivered"),
+                ]
+            )
+        },
         "abcbeta": {
             None: _envelope(
                 [_attempt("#9/1", 9, _iso(3, now), _iso(3, now), label="Handoff")]
