@@ -53,6 +53,8 @@ class Activity:
     last_call: LogEvent | None = None
     last_result: LogEvent | None = None
     last_message: LogEvent | None = None
+    #: True when the selected complete call carries no parseable call
+    #: timestamp: the widget renders the "Last call time is unknown" note.
     time_unknown: bool = False
 
 
@@ -165,11 +167,20 @@ def find_activity(events: tuple[LogEvent, ...]) -> Activity:
         ),
         None,
     )
+    # The note shows whenever the selected complete call has no parseable
+    # call timestamp (dated, undated, mixed or no-pair cases all keep the
+    # same Last-call selection; only the flag changes).
+    time_unknown = last_call is not None and parse_ts(last_call.timestamp_text) is None
     if current:
-        return Activity("tool", current, current[0], last_call, last_result, last_message)
+        return Activity(
+            "tool", current, current[0], last_call, last_result, last_message,
+            time_unknown,
+        )
     if outside_model(rows):
-        return Activity("step", (), rows[-1], last_call, last_result)
-    return Activity("model", (), rows[-1], last_call, last_result, last_message)
+        return Activity("step", (), rows[-1], last_call, last_result,
+                        None, time_unknown)
+    return Activity("model", (), rows[-1], last_call, last_result, last_message,
+                    time_unknown)
 
 
 def parse_ts(text: str | None) -> datetime | None:
