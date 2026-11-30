@@ -86,8 +86,24 @@ from .contract_history import (
     is_instance_running_rejection,
     known_attempt_ids,
 )
+from .cockpit_summaries import (
+    LOADING_TEXT,
+    NO_ATTEMPT_TEXT,
+    ActivitySummary,
+    contract_activity_summary,
+    contract_current_summary,
+    contract_events_summary,
+    contract_identity_summary,
+    legacy_activity_summary,
+    legacy_current_summary,
+    legacy_events_summary,
+    legacy_identity_summary,
+    stats_summary,
+    unsupported_schema_summary,
+)
 from .control import compute_control_mode, control_slug
-from .control_routes import register_control_routes
+from .control_routes import control_module_summary_for, register_control_routes
+from .cost_summary import summarize_cost
 from .fleet import FleetState, poll_forever
 from .gateway import ControlTimeoutError, DockerGateway, GatewayError
 from .history import format_cost
@@ -134,6 +150,46 @@ def format_sse_event(event: str, data: str) -> str:
     for line in lines:
         out += f"data: {line}\n"
     return out + "\n"
+
+
+def _drawer_summaries(request, row) -> dict:
+    """The cockpit module bar summaries rendered server-side with the drawer.
+
+    Identity, current attempt and recent events re-render with the drawer's
+    own ``sse:fleet`` refresh, so their summaries render in place. The
+    control console fills asynchronously (``loading`` until ``/control``
+    answers out of band), except when the instance is not running, when the
+    static unavailable line renders immediately. The unsupported-schema
+    variant reports the schema version on its three modules.
+    """
+    loading = {"loading_text": LOADING_TEXT, "no_attempt_text": NO_ATTEMPT_TEXT}
+    if row is None or getattr(row, "drawer", None) is None and getattr(row, "contract", None) is None:
+        return loading
+    detail = getattr(row, "drawer", None)
+    unsupported = getattr(detail, "unsupported_schema", None)
+    if unsupported is not None:
+        text = unsupported_schema_summary(unsupported)
+        return {**loading, "unsupported_summary": text}
+    if getattr(row, "path", "legacy") == "contract":
+        contract = getattr(row, "contract", None)
+        stale_events = getattr(row, "reach", "live") != "live"
+        return {
+            **loading,
+            "identity_summary": contract_identity_summary(contract),
+            "current_summary": contract_current_summary(contract),
+            "events_summary": contract_events_summary(contract, stale=stale_events),
+            "control_static_summary": control_module_summary_for(row, request),
+        }
+    state = getattr(row, "state", None)
+    stale_current = bool(getattr(getattr(row, "detail", None), "attempt_stale", False))
+    stale_events = getattr(row, "reach", "live") != "live"
+    return {
+        **loading,
+        "identity_summary": legacy_identity_summary(detail, state=state),
+        "current_summary": legacy_current_summary(detail, stale=stale_current),
+        "events_summary": legacy_events_summary(detail, stale=stale_events),
+        "control_static_summary": control_module_summary_for(row, request),
+    }
 
 
 async def fleet_event_stream(
@@ -601,6 +657,7 @@ def create_app(
                 "name": wanted,
                 "selected": wanted,
                 "ctl_slug": control_slug(row.name) if row is not None else "",
+                **(_drawer_summaries(request, row) if wanted and row is not None else {}),
             },
         )
 
@@ -710,6 +767,7 @@ def create_app(
                 "row": row,
                 "name": name,
                 "ctl_slug": control_slug(name),
+                **_drawer_summaries(request, row),
             },
         )
 
@@ -736,12 +794,20 @@ def create_app(
         visible through the publishing and handoff phases when the telemetry
         ``current_attempt`` section is already ``n/a``.
         """
-        slot = "activity-" + name.replace(" ", "-").replace(".", "-")
+        slot = "activity-" + control_slug(name)
         summary_id = slot + "-sum"
         rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
         row = find_row(rows, name)
 
         def page(**extra) -> Response:
+            if "summary" not in extra:
+                extra["summary"] = legacy_activity_summary(
+                    extra.get("activity"),
+                    cur_elapsed=extra.get("cur_elapsed") or "",
+                    since_elapsed=extra.get("since_elapsed") or "",
+                    step_label=extra.get("step_label") or "",
+                    error=extra.get("error"),
+                )
             return templates.TemplateResponse(
                 request,
                 "_activity.html",
@@ -755,6 +821,13 @@ def create_app(
             )
 
         def contract_page(contract, **extra) -> Response:
+            if "summary" not in extra:
+                current = contract.current if contract is not None else None
+                extra["summary"] = contract_activity_summary(
+                    error=extra.get("error"),
+                    current=current,
+                    last_activity_age=extra.get("last_activity_age"),
+                )
             return templates.TemplateResponse(
                 request,
                 "_activity_contract.html",
@@ -1021,7 +1094,7 @@ def create_app(
         else:
             spec = parse_cookie(request.cookies.get(COOKIE_NAME))
             remember = False
-        slot_id = "stats-" + name.replace(" ", "-").replace(".", "-")
+        slot_id = "stats-" + control_slug(name)
         rows, _ = await fleet.snapshot(poll_interval=cfg.poll_interval)
         row = find_row(rows, name)
         ctx: dict = {
@@ -1045,6 +1118,20 @@ def create_app(
         }
 
         def page() -> Response:
+            ctx["stats_summary"] = stats_summary(
+                range_label=spec.label,
+                error=ctx.get("error"),
+                shown=ctx["inst"].shown if ctx.get("inst") is not None else 0,
+                counts=tuple(
+                    (ctx["chart_labels"].get(key, key), ctx["inst"].counts.get(key, 0))
+                    for key in ctx["chart_keys"]
+                )
+                if ctx.get("inst") is not None
+                else (),
+                unreadable=ctx["inst"].unreadable if ctx.get("inst") is not None else 0,
+                capped=bool(ctx.get("capped")),
+                cap=ctx.get("cap"),
+            )
             response = templates.TemplateResponse(request, "_stats.html", ctx)
             if remember:
                 response.set_cookie(

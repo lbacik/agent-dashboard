@@ -91,7 +91,7 @@
   <div class="vc-cockpit-col" data-col="control">
   {% if row.state == "running" %}
   <details class="drawer-section ctl vc-module" id="control-console-{{ ctl_slug }}" hx-preserve open data-persist="cockpit-01">
-    <summary class="vc-module-bar"><h3>01 // Control console</h3></summary>
+    <summary class="vc-module-bar"><h3>01 // Control console</h3> <span id="control-{{ ctl_slug }}-sum" class="vc-module-sum">{{ loading_text }}</span></summary>
     <div class="vc-module-body">
     <div class="ctl-feedback" id="ctl-feedback-{{ ctl_slug }}"></div>
     <div class="ctl-body" id="ctl-body-{{ ctl_slug }}"
@@ -104,14 +104,14 @@
   </details>
   {% else %}
   <details class="drawer-section vc-module" open data-persist="cockpit-01">
-    <summary class="vc-module-bar"><h3>01 // Control console</h3></summary>
+    <summary class="vc-module-bar"><h3>01 // Control console</h3> <span id="control-{{ ctl_slug }}-sum" class="vc-module-sum">{{ control_static_summary }}</span></summary>
     <div class="vc-module-body">
     <p class="hint">Control is offered only while the instance runs.</p>
     </div>
   </details>
   {% endif %}
   <details class="drawer-section vc-module" open data-persist="cockpit-02">
-    <summary class="vc-module-bar"><h3>02 // Identity &amp; last attempt</h3></summary>
+    <summary class="vc-module-bar"><h3>02 // Identity &amp; last attempt</h3> <span id="identity-{{ ctl_slug }}-sum" class="vc-module-sum">{{ identity_summary }}</span></summary>
     <div class="vc-module-body">
     <h4>Identity &amp; Intake</h4>
     <dl class="facts">
@@ -156,11 +156,11 @@
   </details>
   </div>
   <div class="vc-cockpit-col" data-col="telemetry">
-  {% set activity_id = "activity-" ~ (row.name | replace(" ", "-") | replace(".", "-")) %}
+  {% set activity_id = "activity-" ~ ctl_slug %}
   {% if c is not none and c.current is not none %}
   <div id="{{ activity_id }}" hx-preserve>
     <details class="activity vc-module" open data-activity-group="activity" data-persist="cockpit-03">
-      <summary class="vc-module-bar"><h3 class="activity-label">03 // Activity</h3> <span id="{{ activity_id }}-sum" class="activity-sum"></span></summary>
+      <summary class="vc-module-bar"><h3 class="activity-label">03 // Activity</h3> <span id="{{ activity_id }}-sum" class="vc-module-sum activity-sum">{{ loading_text }}</span></summary>
       <div class="activity-body" data-scroll-key="activity-body"
            hx-get="/instances/{{ row.name | urlencode }}/activity" hx-trigger="load, sse:fleet[document.visibilityState === 'visible' && (!this.closest('details') || this.closest('details').open)]" hx-target="this" hx-swap="innerHTML">
         <p class="hint">Loading activity…</p>
@@ -169,14 +169,14 @@
   </div>
   {% else %}
   <details class="drawer-section vc-module" data-activity-idle open data-persist="cockpit-03">
-    <summary class="vc-module-bar"><h3>03 // Activity</h3></summary>
+    <summary class="vc-module-bar"><h3>03 // Activity</h3> <span id="activity-{{ ctl_slug }}-sum" class="vc-module-sum activity-sum">{{ no_attempt_text }}</span></summary>
     <div class="vc-module-body">
     <p class="hint">No attempt in progress.</p>
     </div>
   </details>
   {% endif %}
   <details class="drawer-section vc-module" open data-persist="cockpit-04">
-    <summary class="vc-module-bar"><h3>04 // Current attempt</h3></summary>
+    <summary class="vc-module-bar"><h3>04 // Current attempt</h3> <span id="current-{{ ctl_slug }}-sum" class="vc-module-sum">{{ current_summary }}</span></summary>
     <div class="vc-module-body">
     {% if c is none or c.current is none %}
     <p class="hint">No attempt in progress.</p>
@@ -271,9 +271,9 @@
   </details>
   </div>
   <div class="vc-cockpit-col" data-col="history">
-  {% set slot_id = "stats-" ~ (row.name | replace(" ", "-") | replace(".", "-")) %}
+  {% set slot_id = "stats-" ~ ctl_slug %}
   <details class="drawer-section vc-module" open data-persist="cockpit-05">
-  <summary class="vc-module-bar"><h3>05 // Attempt statistics</h3></summary>
+  <summary class="vc-module-bar"><h3>05 // Attempt statistics</h3> <span id="{{ slot_id }}-sum" class="vc-module-sum" hx-preserve>{{ loading_text }}</span></summary>
   <div class="vc-module-body">
   <div id="{{ slot_id }}" hx-preserve
        hx-get="/instances/{{ row.name | urlencode }}/stats" hx-trigger="load" hx-swap="innerHTML">
@@ -282,7 +282,7 @@
   </div>
   </details>
   <details class="drawer-section vc-module" open data-persist="cockpit-06">
-    <summary class="vc-module-bar"><h3>06 // Recent events</h3></summary>
+    <summary class="vc-module-bar"><h3>06 // Recent events</h3> <span id="events-{{ ctl_slug }}-sum" class="vc-module-sum">{{ events_summary }}</span></summary>
     <div class="vc-module-body">
     {% if c is not none and c.events %}
     <ul class="events">
