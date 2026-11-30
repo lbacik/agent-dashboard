@@ -4,16 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-dashboard"
-version = "0.5.5"
+version = "0.5.6"
 description = "Web dashboard for a fleet of simple-coding-agent containers on one Docker host, with optional control actions (read-only with control off) and optional LAN mode with sign-in."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
   "fastapi==0.165.0",
-  "uvicorn>=0.30",
+  "uvicorn==0.55.0",
   "jinja2>=3.1",
-  "httpx>=0.27",
+  "httpx==0.29.0",
   "argon2-cffi>=25.1.0",
   # Contract path (ADR 0014): pinned tag; only the library's pure parts are
   # used (DTOs/validation, argv grammar, envelope classification, capability
